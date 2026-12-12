@@ -10,7 +10,7 @@ Native child events may share the parent session ID. The adapter uses the
 observed SubagentStart turn/child pair to route prompt/tool events to the child
 binding for observation only. The adapter injects no handoff permission packet.
 A child checkpoint never completes the whole parent goal. Collect concrete results,
-then close with the actual native receipt.
+then close with an actual native receipt if that tool is exposed. With explicit schema 2 unavailable-closure policy, retain the completed result and diagnose native closure as unverified.
 
 This implements runtime plan subphase 2.2. Select responsibilities on demand:
 thinker explores assumptions; planner defines work; executor implements; tester
@@ -44,15 +44,14 @@ spawn is permitted, including by the orchestrator responsibility.
 The quota counts every unclosed child owned by the pair, including completed children.
 `max_open` defaults to 3, is configurable at the first assignment, and cannot change
 for that pair later. `check_spawn(root, task_id, parent_session_id)` returns a read-only
-`allowed` boolean and `reason` for the main PreToolUse hook to allow or deny a native
-spawn. It counts prior explicit assignments and PostToolUse-inferred assignments
-equally. Registered children are denied even after closure. Literal edit paths resolve against the workspace, stay inside
+`allowed` boolean and `reason` for the parent to check before a native spawn; the hook never denies tools. It counts prior explicit assignments and PostToolUse-inferred assignments
+equally. The explicit policy check rejects recursive dispatch by registered children even after closure; this is a parent scheduling decision, not a hook permission denial. Literal edit paths resolve against the workspace, stay inside
 it and outside `.mega`, and must not overlap any open assignment in the registry,
 including other tasks/parents. Equal files, directory/descendant paths, `..` aliases,
 and symlink aliases overlap. An empty edit set declares no edit ownership. It is not
 a sandbox: native permissions and a child's adherence to its brief remain separate.
 
-Before dispatch, invoke `check_spawn` through the main PreToolUse hook, issue a
+Before dispatch, the parent explicitly calls `check_spawn`, then issues a
 narrowly scoped native spawn from the parent, and observe its PostToolUse result.
 Unknown returned child IDs are registered to the exact task and parent with an
 inferred role, brief objective, empty edit set, and `scope_confirmed: false`.
@@ -63,13 +62,9 @@ inferences, not confirmed permissions. Call `assign` on that same ID and owner t
 confirm its objective, edit set, role and verification. This refinement does not
 consume another slot. Prior explicit assignments are preserved by observation.
 
-The registry never spawns or closes agents itself. Main hooks translate the spawn
-check into a native PreToolUse denial. The check is a snapshot, not a reservation
-across the native call; serialize dispatch in the parent and configure the native
-thread cap to 3. A PostToolUse handler cannot undo a spawn that already ran. If
+The registry never spawns or closes agents itself. Hooks observe native results without PreToolUse permission denial. The check is a snapshot, not a reservation across the native call; serialize dispatch in the parent and respect the current native concurrency limit. Do not rewrite native preferences to match a local default. A PostToolUse handler cannot undo a spawn that already ran. If
 concurrent or unguarded native calls exceed the registry quota, observation retains
-the actual child with `policy_violation` so cleanup can include it, and further
-spawn checks deny. A Start hook may precede assignment; it ignores unknown IDs until
+the actual child with `policy_violation` so cleanup can include it, and further explicit spawn checks report `allowed: false`. A Start hook may precede assignment; it ignores unknown IDs until
 PostToolUse obtains the authoritative spawn result.
 
 ## CLI interface
@@ -113,10 +108,8 @@ including closed ones. `cleanup` returns:
 }
 ```
 
-Execute those calls through the parent runtime, then record each actual receipt
-with `close`. Cleanup does not mutate status or close anything. Unknown IDs and
-other owners are never included. Before handoff, read cleanup again and require
-`owned_ids: []`.
+When the native close tool is exposed, execute its actual supported calls through the parent runtime, then record each actual receipt with `close`. The displayed request is a supported receipt convention, not a promise the current host exposes that tool. Cleanup does not mutate status or close anything. Unknown IDs and
+other owners are never included. Before handoff, read cleanup and the shared completion-hygiene diagnosis again. Schema 1 and schema 2 required-closure tasks require actual closure. Schema 2 unavailable-closure tasks may retain their own completed records with an explicit unverified-closure limitation; assigned children still block. Another owner's open child requires explicit handoff and result reconciliation; never close it implicitly.
 
 ## Completion and native close receipts
 
@@ -163,10 +156,11 @@ does not invent a result. Tests use explicit fixtures, not live closure evidence
 open_agents(root: Path, task_id: str) -> list
 observe(payload: dict, root: Path, task_id: str) -> dict
 check_spawn(root: Path, task_id: str, parent_session_id: str) -> dict
+completion_hygiene(root: Path, task: dict) -> dict
 ```
 
 `open_agents` returns unclosed records with the exact task ID across its parents.
-Callers enforcing a parent-specific gate must also filter `parent_session_id`.
+Stop and final-gate use `completion_hygiene(root, task)` for the same explicit ownership/capability policy. Other parent-specific consumers must filter `parent_session_id`.
 It is a registry snapshot, not a global runtime inventory. Corrupt storage raises
 `ValueError`; filesystem errors raise `OSError`. Never treat these as an empty list.
 
@@ -204,7 +198,7 @@ and leave the child open. Ordinary Start/Stop observations never invent closure.
 
 `check_spawn` returns `{"allowed": BOOL, "reason": STRING, "open_count": INT,
 "max_open": INT}` for a parent, or `{"allowed": false, "reason": STRING}` when
-recursive spawning is denied. It is read-only, including for absent registries;
+recursive dispatch is outside the local policy. It is read-only, including for absent registries;
 invalid inputs or corrupt storage raise errors rather than allowing fan-out.
 
 ## Proof
@@ -222,3 +216,11 @@ read-only cleanup, corruption, and invalid inputs. No native children are create
 
 The orchestrator owns branch changes and integration. A child in a shared checkout must not switch or create branches, stage unrelated files, or commit unless explicitly assigned. The parent's declared dedicated branch already provides task isolation. Use a separate worktree when filesystem isolation is required; a fresh conversation alone does not isolate files.
 
+
+## Independent outcome review
+
+For substantial execution, dispatch an actual native reviewer separately from any native Goal call. Supply the original request and accepted steering, requirement-to-obligation matrix, constraints/defaults, explicit exclusions, source paths and concrete scope/quality questions. The parent integrates findings and completes omitted authorized work; a reviewer checkpoint cannot narrow the original outcome.
+
+Collect the actual final reviewer result and pin its session-log source, identity, parent lineage, exact task, request hash, requirement IDs, coverage and current input hashes. Schema 2 certification compares the report to that observed source. A role label, caller-authored PASS report, copied result or executor session renamed as reviewer does not establish independence. Legacy caller-attested evidence retains that qualification. See [runtime enforcement](runtime-enforcement.md#native-goals-and-independent-review) for report fields.
+
+`completion_hygiene` returns `blocking` IDs, `owned_open` and `foreign_open` records, and `limitations`. It performs no close calls or ownership transfer. Completed records consume native slots until actual closure when that capability exists; unavailable closure is an honest limitation rather than an invented free slot. Keep quota policy distinct from native configuration and current tool availability.

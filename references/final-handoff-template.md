@@ -1,6 +1,6 @@
 # Final Handoff Template
 
-Use this at completion.
+Use the relevant fields at completion. Small reversible changes need only the result and relevant verification. Substantial work retains full-goal proof; omit irrelevant process fields from the user-facing answer.
 
 ```text
 Megaskill Handoff
@@ -29,9 +29,12 @@ Megaskill Handoff
 - Remaining gaps:
 - Whole-plan final gate:
 - Original outcome and unmet obligation IDs:
+- Required inputs, unimplemented stages and explicit scope changes:
+- Independent review coverage and assurance (observed source or legacy caller-attested):
 - Task contract and current proof:
 - Material decision IDs / ADR links:
-- Owned children closed (native receipts):
+- Owned children collected; native closure receipts or explicit unavailable capability:
+- Native Goal actual status/readback and continuation owner (when requested):
 - Installed / trusted / runtime-tested hook coverage:
 - Verdict: done | blocked | not done
 ```

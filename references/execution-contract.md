@@ -2,6 +2,8 @@
 
 ## Pre-Edit Declaration
 
+Use this full declaration for substantial/high-risk execution; scale small reversible changes to a short goal, edit surface and relevant proof. Audit/plan-only requests remain analysis work.
+
 Before mutating files, state:
 
 ```text
@@ -32,7 +34,7 @@ Rules:
 
 - Use `scripts/mega_state.py record` to capture ordered progress when the task spans multiple phases, agents, commits, or verification surfaces.
 - Use `scripts/mega_state.py validate` before final handoff for stateful multi-phase plans.
-- Use `scripts/mega_state.py final-gate --plan PLAN.md --whole-plan --verdict done` before claiming completion on whole-plan requests.
+- Use `scripts/mega_state.py final-gate --plan PLAN.md --whole-plan --task TASK --root .mega --verdict done` before claiming completion on whole-plan requests.
 - Use `scripts/mega_plan_dashboard.py PLAN.md --no-open` for deterministic generation and `--open` or interactive defaults when the user expects the dashboard to appear in the browser.
 - In CI or noninteractive execution, suppress browser launch with `--no-open`.
 - Dashboard success requires readback of the generated HTML and, for UI-facing dashboard changes, browser smoke or an explicit real blocker after tooling install/repair was attempted.
@@ -164,7 +166,7 @@ Armageddon mode is an adversarial verification pass. It tries to break the resul
 
 Scale Armageddon by damage radius:
 
-- Small: 3-5 adversarial checks against the changed surface.
+- Small: relevant direct and edge checks against the changed surface; avoid a fixed test count for trivial edits.
 - Moderate: changed surface plus one adjacent consumer or workflow.
 - Large/Systemic: full adversarial pass across entry points, contracts, and live/deploy surfaces where available.
 
@@ -262,8 +264,8 @@ When the user asks to execute the whole plan, finish all phases, not drop the pl
 
 Before a final answer on multi-phase whole-plan work:
 
-1. Run `scripts/mega_state.py final-gate --plan PLAN.md --whole-plan --verdict done` if claiming `done`.
-2. Run `scripts/mega_state.py final-gate --plan PLAN.md --whole-plan --verdict blocked` if claiming `blocked`.
+1. Run `scripts/mega_state.py final-gate --plan PLAN.md --whole-plan --task TASK --root .mega --verdict done` if claiming `done`.
+2. Run `scripts/mega_state.py final-gate --plan PLAN.md --whole-plan --task TASK --root .mega --verdict blocked` if claiming `blocked`.
 3. If the gate finds incomplete subphases and no blocker, continue the next executable subphase instead of sending a final answer.
 4. Do not use `not done` as a final handoff for a whole-plan request unless the user explicitly asked for a progress report rather than continued execution.
 
@@ -282,3 +284,13 @@ Stop only for:
 - verification failure that requires user/environment action
 
 Everything else should be inspected, fixed, verified, and continued.
+
+## Workflow Size and Original-Goal Coverage
+
+The full planning and ledger procedure above applies to substantial/high-risk execution. For an audit or planning request, inspect and return the requested analysis without executing fixes or registering an execute task. For a small reversible change, a brief goal/edit-surface declaration and a relevant direct check/readback suffice. Do not require dashboards, a research document, a commit per trivial action or a fixed subagent roster. Domain-specific proof and high-risk controls still apply where the actual change warrants them.
+
+New substantial tasks use schema 2 with `outcome_context`, exact requirement-to-obligation mappings and an explicit `runtime_policy`; see [runtime enforcement](runtime-enforcement.md). Keep the original request, accepted decisions, assumptions/defaults and exclusions visible to the executor and independent reviewer. A narrowly correct subset cannot certify a wider unfinished request. Missing engineering/site inputs must be listed as required inputs for the affected checks; missing requested design methods remain unfinished work. Continue work already authorized when omitted scope is discovered.
+
+Substantial execution requires a real independent reviewer, current source hashes, relevant quality coverage and full-goal completeness review. Compare the final artifact through its native/editable or user-visible surface. A numerical PASS does not prove document layout, presentation quality or the complete design chain. Caller-attested review is labeled as such and cannot supply schema 2 observed-review assurance.
+
+For registered tasks, every final-gate command above must also include `--task TASK --root .mega`. State-only history cannot certify execution. Native hook coverage is independently optional unless explicitly required; lack of receipts cannot become a tool-permission denial. Select exactly one continuation owner (`hook`, `goal` or `manual`) and follow [native Goal integration](runtime-enforcement.md#native-goals-and-independent-review).
