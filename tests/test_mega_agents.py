@@ -12,6 +12,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mega_agents.py"
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("mega_agents", SCRIPT)
 agents = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(agents)
@@ -661,6 +662,107 @@ print(json.dumps({'quota_reported_without_tool_lock': True, 'closed_from_previou
             with self.assertRaises(ValueError): agents.completion_hygiene(self.root, self.task(2))
             self.assertEqual(path.read_bytes(), before)
         path.write_text(json.dumps(original))
+
+
+    def cleanup_contract(self, version=2, **policy):
+        import hashlib
+        plan = self.workspace / 'PLAN.md'; plan.write_text('### Subphase 1.1: Work\n')
+        task = dict(schema_version=version, task_id='task', root=str(self.root.resolve()),
+                    plan=str(plan.resolve()), plan_hash=hashlib.sha256(plan.read_bytes()).hexdigest(),
+                    goal='complete requested outcome', mode='execute', status='active', session_id='parent',
+                    obligations=[dict(id='1.1', proof_kinds=['test', 'readback'], depends_on=[])])
+        if version == 2:
+            task.update(runtime_policy=self.task(2, **policy)['runtime_policy'], outcome_context=dict(
+                request='complete requested outcome', deliverables=['verified result'],
+                requirements=[dict(id='R1', description='complete requested outcome', obligations=['1.1'])],
+                constraints=[], exclusions=[], required_review_coverage=[]))
+        path = self.root / 'tasks/task.json'; path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(task))
+        return path
+
+    def readonly_snapshot(self):
+        return {str(path.relative_to(self.workspace)): path.read_bytes()
+                for path in self.workspace.rglob('*') if path.is_file()}
+
+    def test_cleanup_v2_unavailable_retains_inventory_without_impossible_calls(self):
+        self.assign(); agents.complete(self.root, 'task', 'parent', 'child')
+        self.cleanup_contract()
+        before = self.readonly_snapshot()
+        result = agents.cleanup(self.root, 'task', 'parent')
+        self.assertEqual(result['owned_ids'], ['child'])
+        self.assertEqual(result['required_native_close_calls'], [])
+        self.assertEqual(result['policy_mode'], 'unavailable')
+        self.assertEqual(result['policy_source'], 'task-contract')
+        self.assertTrue(result['requested_parent_is_task_owner'])
+        self.assertEqual(result['task_session_id'], 'parent')
+        self.assertEqual(result['hygiene']['blocking'], [])
+        self.assertIn('closure unverified', result['hygiene']['limitations'][0])
+        self.assertEqual(result['hygiene']['owned_open'][0]['status'], 'completed')
+        self.assertNotIn('close_receipt', result['hygiene']['owned_open'][0])
+        self.assertEqual(agents.check_spawn(self.root, 'task', 'parent')['open_count'], 1)
+        self.assertEqual(self.readonly_snapshot(), before)
+        cli = self.cli('cleanup')
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(json.loads(cli.stdout), result)
+        self.assertEqual(self.readonly_snapshot(), before)
+
+    def test_cleanup_unavailable_assigned_and_foreign_still_block_with_exact_scope(self):
+        self.assign()
+        self.assign('foreign', parent_session_id='other-parent')
+        agents.complete(self.root, 'task', 'other-parent', 'foreign')
+        self.cleanup_contract()
+        before = self.readonly_snapshot()
+        result = agents.cleanup(self.root, 'task', 'parent')
+        self.assertEqual(result['owned_ids'], ['child'])
+        self.assertEqual(result['required_native_close_calls'], [])
+        self.assertEqual(result['hygiene']['blocking'], ['child', 'foreign'])
+        self.assertIn('closure remains unverified', result['hygiene']['limitations'][0])
+        diagnostic = agents.cleanup(self.root, 'task', 'other-parent')
+        self.assertFalse(diagnostic['requested_parent_is_task_owner'])
+        self.assertEqual(diagnostic['task_session_id'], 'parent')
+        self.assertEqual(diagnostic['owned_ids'], ['foreign'])
+        self.assertEqual(diagnostic['required_native_close_calls'], [])
+        self.assertEqual(diagnostic['hygiene']['blocking'], ['child'])
+        self.assertEqual(self.readonly_snapshot(), before)
+
+    def test_cleanup_legacy_and_required_policies_keep_actual_close_required(self):
+        self.assign(); agents.complete(self.root, 'task', 'parent', 'child')
+        self.assign('foreign', parent_session_id='other-parent')
+        expected = [{'tool': 'close_agent', 'arguments': {'target': 'child'}}]
+        legacy = agents.cleanup(self.root, 'task', 'parent')
+        self.assertEqual(legacy['policy_source'], 'legacy-no-contract')
+        self.assertIsNone(legacy['requested_parent_is_task_owner'])
+        self.assertEqual(legacy['required_native_close_calls'], expected)
+        for version in (1, 2):
+            self.cleanup_contract(version, native_closure='required', close_tool_available=True)
+            before = self.readonly_snapshot()
+            result = agents.cleanup(self.root, 'task', 'parent')
+            self.assertEqual(result['policy_mode'], 'required')
+            self.assertEqual(result['required_native_close_calls'], expected)
+            self.assertEqual(result['hygiene']['blocking'], ['child', 'foreign'])
+            self.assertEqual(self.readonly_snapshot(), before)
+        # Recovery is available after plan edits; no outcome is certified by cleanup.
+        (self.workspace / 'PLAN.md').write_text('revised plan')
+        self.assertEqual(agents.cleanup(self.root, 'task', 'parent')['required_native_close_calls'], expected)
+
+    def test_cleanup_present_invalid_contract_fails_closed_without_writes(self):
+        self.assign()
+        path = self.cleanup_contract(); original = json.loads(path.read_text())
+        broken = []
+        for value in (None, {}, dict(original, schema_version=3),
+                      dict(original, runtime_policy=dict(original['runtime_policy'], close_tool_available=True)),
+                      dict(original, outcome_context={}), dict(original, session_id={'invalid': True})):
+            broken.append(json.dumps(value))
+        broken.append('{')
+        for raw in broken:
+            path.write_text(raw); before = self.readonly_snapshot()
+            with self.subTest(raw=raw):
+                with self.assertRaises((ValueError, TypeError)):
+                    agents.cleanup(self.root, 'task', 'parent')
+                cli = self.cli('cleanup')
+                self.assertEqual(cli.returncode, 2, cli.stderr)
+                self.assertNotIn('Traceback', cli.stderr)
+                self.assertEqual(self.readonly_snapshot(), before)
 
 
 if __name__ == "__main__":

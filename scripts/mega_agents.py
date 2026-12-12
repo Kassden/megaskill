@@ -359,12 +359,39 @@ def close(root: Path, task_id: str, parent_session_id: str, agent_id: str, recei
 
 
 def cleanup(root: Path, task_id: str, parent_session_id: str) -> dict:
-    """Report exact calls; do not write storage or close native children."""
-    ids = [row["agent_id"] for row in list_agents(root, task_id, parent_session_id)
-           if row["status"] != "closed"]
-    return {"task_id": task_id, "parent_session_id": parent_session_id,
-            "owned_ids": ids, "required_native_close_calls": [
-                {"tool": "close_agent", "arguments": {"target": agent_id}} for agent_id in ids
+    """Diagnose exact logical ownership under the task's actual closure policy.
+
+    This is read-only. Requested parents other than the task's current executor
+    receive explicitly scoped diagnostics, never an implicit ownership transfer.
+    """
+    _owner(task_id, parent_session_id)
+    from mega_store import safe_id
+    contract_path = root / 'tasks' / (safe_id(task_id) + '.json')
+    present = contract_path.exists() or contract_path.is_symlink()
+    if present:
+        from mega_completion import load_contract
+        # A stale plan cannot prevent recovery; malformed present contracts must
+        # never fall back to the legacy close-required policy.
+        task = load_contract(root, task_id, check_plan=False)
+        task_session = task.get('session_id')
+        if task_session is not None:
+            _text(task_session, 'session_id')
+    else:
+        task = {'schema_version': 1, 'task_id': task_id}
+        task_session = None
+    hygiene = completion_hygiene(root, dict(task, session_id=parent_session_id))
+    unavailable = (task['schema_version'] == 2
+                   and task['runtime_policy']['native_closure'] == 'unavailable')
+    ids = [row['agent_id'] for row in hygiene['owned_open']]
+    return {'task_id': task_id, 'parent_session_id': parent_session_id,
+            'owned_ids': ids,
+            'policy_mode': 'unavailable' if unavailable else 'required',
+            'policy_source': 'task-contract' if present else 'legacy-no-contract',
+            'task_session_id': task_session,
+            'requested_parent_is_task_owner': parent_session_id == task_session if present else None,
+            'hygiene': hygiene,
+            'required_native_close_calls': [] if unavailable else [
+                {'tool': 'close_agent', 'arguments': {'target': agent_id}} for agent_id in ids
             ]}
 
 

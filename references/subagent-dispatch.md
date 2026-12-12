@@ -160,7 +160,14 @@ completion_hygiene(root: Path, task: dict) -> dict
 ```
 
 `open_agents` returns unclosed records with the exact task ID across its parents.
-Stop and final-gate use `completion_hygiene(root, task)` for the same explicit ownership/capability policy. Other parent-specific consumers must filter `parent_session_id`.
+Cleanup, Stop and final-gate use `completion_hygiene(root, task)` for the same explicit ownership/capability policy. Other parent-specific consumers must filter `parent_session_id`.
+`cleanup` preserves physical unclosed `owned_ids` and quota accounting, and reports
+`policy_mode`, `policy_source`, shared `hygiene`, the task owner and whether the
+requested parent is that owner. With a validated schema 2 unavailable-close policy,
+`required_native_close_calls` is empty: completed owned records retain explicit
+unverified-closure limitations, while assigned or foreign children still block.
+Missing contracts retain strict legacy calls; malformed existing contracts fail
+validation. Cleanup is read-only and never closes, adopts or releases native slots.
 It is a registry snapshot, not a global runtime inventory. Corrupt storage raises
 `ValueError`; filesystem errors raise `OSError`. Never treat these as an empty list.
 
