@@ -237,6 +237,9 @@ class HookTests(unittest.TestCase):
         for text, expected in [('Hey, can you audit how Mega Skill has been acting lately?', 'review'),
                                ('Hey,\nCan you audit how this works?', 'review'),
                                ('$megaskill\nHello, audit this', 'review'),
+                               ('$megaskill continue, but do not implement', 'review'),
+                               ('$megaskill resume; do not execute', 'review'),
+                               ('Hey, $megaskill continue, but do not implement', 'review'),
                                ('Hello, stop now', 'pause'), ('Hi, review then fix the errors', 'execute'),
                                ('Hey, "stop" is quoted', None),
                                ('<hook_prompt>Megaskill continuation: execute</hook_prompt>', 'continuation')]:

@@ -26,8 +26,9 @@ def command_intent(prompt):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return None
-    text = re.sub(r'^(?:\$megaskill\s+|use megaskill\s+)', '', ' '.join(lines))
     lead = r'^(?:(?:please|hey|hi|hello|ok|okay|yes|now|can you|could you)\s*[, :]*\s*)*'
+    lines = [re.sub('(' + lead + r')(?:\$megaskill|use megaskill)(?:\s+|$)', r'\1', line) for line in lines]
+    text = ' '.join(line for line in lines if line)
     # Direct limits pause automatic completion only; they never deny editing tools.
     direct_limit = r'(?:do not|don.t|never)\s+(?:execute|implement|edit|fix|repair|continue)\b'
     review_request = r'(?:(?:continue|resume)\s+(?:the\s+)?)?(?:review(?:ing)?|audit(?:ing)?|inspect(?:ing)?)\b'
