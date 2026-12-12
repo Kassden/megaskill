@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from mega_task import register, event
+from mega_task import register, event, revise_contract
 from mega_completion import evaluate
 from mega_store import digest, atomic_json, read_json, append_jsonl
 from mega_plan_check import validate
@@ -18,6 +18,8 @@ class CompletionRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.cwd = Path(self.tmp.name); self.root = self.cwd / '.mega'
+        bindings = patch.dict(os.environ, MEGA_BINDINGS_DIR=str(self.cwd / 'bindings'))
+        bindings.start(); self.addCleanup(bindings.stop)
         self.plan = self.cwd / 'PLAN.md'
         self.plan.write_text('# Plan\n### Subphase 1.1: First\n### Subphase 1.10: Second\n')
         self.artifact = self.cwd / 'artifact.txt'; self.artifact.write_text('expected')
@@ -315,3 +317,124 @@ class CompletionRuntimeTests(unittest.TestCase):
                 self.assertEqual(evaluate(self.root, 'one')['verdict'], 'paused')
             with self.assertRaises(ValueError): event(self.root, 'one', 'done', '1.1', proof_ids=[])
         with self.assertRaises(ValueError): event(self.root, 'one', 'arbitrary_audit')
+
+    def valid_revision_plan(self):
+        fixture = Path(__file__).parent / 'fixtures/root-cause-gate-good.md'
+        self.plan.write_text(fixture.read_text() + '\n### Subphase 1.10: Second\n' +
+                             fixture.read_text().split('### Subphase 1.1:', 1)[1].split('\n', 1)[1])
+        self.assertEqual(validate(self.plan.read_text()), [])
+
+    def context(self):
+        return dict(request='both artifacts', deliverables=['verified artifacts'],
+                    requirements=[dict(id='full', description='all requested output', obligations=['1.1', '1.10'])],
+                    constraints=[], exclusions=[], required_review_coverage=[])
+
+    def test_reconcile_preserves_policy_and_invalidates_changed_plan(self):
+        self.valid_revision_plan()
+        original = self.rewrite_contract(plan_hash=digest(self.plan), obligations=[
+            dict(id='1.1', proof_kinds=['test'], depends_on=[]),
+            dict(id='1.10', proof_kinds=['readback'], depends_on=['1.1'])])
+        task = read_json(self.root / 'tasks/one.json')
+        self.plan.write_text(self.plan.read_text() + '\nWording clarified.\n')
+        result = revise_contract(self.root, 'one', 'wording', 'user requested update', apply=True)
+        revised = read_json(self.root / 'tasks/one.json')
+        self.assertEqual(revised['obligations'], task['obligations'])
+        self.assertEqual(result['changed_fields'], ['plan_hash'])
+        history = [json.loads(v) for v in (self.root / 'tasks/one.revisions.jsonl').read_text().splitlines()]
+        self.assertEqual(history[0]['original'], task)
+        self.assertTrue(result['requires_fresh_proof'])
+
+    def test_invalid_reconcile_writes_no_contract_or_events(self):
+        self.valid_revision_plan()
+        self.rewrite_contract(plan_hash=digest(self.plan))
+        path = self.root / 'tasks/one.json'; before = path.read_bytes()
+        for obligations in ([dict(id='1.1', proof_kinds=['test'], depends_on=['missing'])],
+                            [dict(id='1.1', proof_kinds=['test'], depends_on=[]),
+                             dict(id='1.10', proof_kinds=['test'], depends_on=['1.10'])]):
+            with self.assertRaises(ValueError):
+                revise_contract(self.root, 'one', 'bad policy', 'user requested update', obligations=obligations, apply=True)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse((self.root / 'tasks/one.events.jsonl').exists())
+            self.assertFalse((self.root / 'tasks/one.revisions.jsonl').exists())
+        self.plan.write_text(self.plan.read_text().replace('Subphase 1.10:', 'Subphase 1.20:'))
+        with self.assertRaises(ValueError): revise_contract(self.root, 'one', 'new ID', 'user', apply=True)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_v2_migration_requires_validated_current_preview_and_preserves_history(self):
+        self.valid_revision_plan(); self.rewrite_contract(plan_hash=digest(self.plan))
+        self.prove('1.1'); self.prove('1.10')
+        ledger = self.root / 'tasks/one.events.jsonl'; before = ledger.read_text()
+        policy = dict(native_closure='unavailable', close_tool_available=False, native_continuation='manual')
+        args = dict(context=self.context(), runtime_policy=policy, migrate=True)
+        preview = revise_contract(self.root, 'one', 'explicit migration', 'user update', **args)
+        self.assertEqual(read_json(self.root / 'tasks/one.json')['schema_version'], 1)
+        self.assertEqual(ledger.read_text(), before)
+        with self.assertRaises(ValueError):
+            revise_contract(self.root, 'one', 'explicit migration', 'user update', apply=True, **args)
+        revise_contract(self.root, 'one', 'explicit migration', 'user update', apply=True,
+                        expected=preview['revision_sha256'], **args)
+        self.assertTrue(ledger.read_text().startswith(before))
+        self.assertEqual(read_json(self.root / 'tasks/one.json')['schema_version'], 2)
+        self.assertEqual(evaluate(self.root, 'one')['verdict'], 'continue')
+
+    def test_v2_unknown_policy_and_schema_fields_fail_before_write(self):
+        from mega_completion import validate_contract
+        base = read_json(self.root / 'tasks/one.json')
+        for changes in (dict(schema_version=3), dict(invented=True), dict(runtime_policy={}),
+                        dict(obligations=[dict(id='1.1', proof_kinds=['test'], invented=True)])):
+            with self.assertRaises(ValueError): validate_contract(dict(base, **changes), self.root, 'one')
+        for policy in (dict(native_closure='unavailable', close_tool_available=True, native_continuation='hook'),
+                       dict(native_closure='required', close_tool_available=True, native_continuation='hook', invented=True)):
+            with self.assertRaises(ValueError):
+                register(self.root, 'bad-v2', self.plan, 'goal', schema_version=2, context=self.context(), runtime_policy=policy)
+            self.assertFalse((self.root / 'tasks/bad-v2.json').exists())
+
+    def test_failed_proof_diagnostics_are_bounded_and_redacted(self):
+        r = self.cli('prove', '--id', 'one', '--obligation', '1.1', '--kind', 'test',
+                     '--artifact', str(self.artifact), '--', sys.executable, '-c',
+                     'print("token=private-value password=also-private " + "x"*5000); raise SystemExit(4)')
+        self.assertEqual(r.returncode, 1, r.stderr)
+        record = json.loads(r.stdout)
+        self.assertLessEqual(len(record['failure_output']), 4096)
+        self.assertNotIn('private-value', record['failure_output'])
+        self.assertNotIn('also-private', record['failure_output'])
+        self.assertIn('[REDACTED]', record['failure_output'])
+        self.assertIn('timestamp', record)
+
+    def test_cli_v2_registration_and_migration_goal_snapshot_are_explicit(self):
+        fixture = Path(__file__).parent / 'fixtures/root-cause-gate-good.md'
+        self.plan.write_text(fixture.read_text())
+        obligations = [dict(id='1.1', proof_kinds=['test'], depends_on=[])]
+        self.rewrite_contract(plan_hash=digest(self.plan), obligations=obligations, session_id='native-session')
+        context = self.context(); context['requirements'][0]['obligations'] = ['1.1']
+        policy = dict(native_closure='unavailable', close_tool_available=False, native_continuation='goal')
+        objective = 'Finish every requested deliverable with verification'
+        source = self.cwd / 'native-result.json'
+        atomic_json(source, {'goal': {'threadId': 'native-session', 'objective': objective, 'status': 'active'}})
+        association = dict(schema_version=1, thread_id='native-session', objective=objective, status='active',
+                           source={'path': str(source.resolve()), 'sha256': digest(source)})
+        paths = {}
+        values = {'context': context, 'runtime-policy': policy, 'native-goal': association,
+                  'acceptance': {'1.1': [dict(kind='text', description='actual artifact',
+                                           path=str(self.artifact.resolve()), equals='expected')]}}
+        for name, value in values.items():
+            paths[name] = self.cwd / (name + '.json'); atomic_json(paths[name], value)
+        extra = [argument for name in paths for argument in ('--' + name, str(paths[name]))]
+        # No host tools run here: this JSON is a fixture snapshot, not native runtime evidence.
+        result = self.cli('register', '--id', 'v2', '--schema-version', '2', '--plan', str(self.plan),
+                          '--goal', objective, '--session', 'native-session', *extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_json(self.root / 'tasks/v2.json')['native_goal'], association)
+        args = ['migrate', '--id', 'one', '--goal', objective, '--authority', 'explicit update',
+                '--reason', 'native goal association', *extra]
+        preview = self.cli(*args)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertTrue(json.loads(preview.stdout)['dry_run'])
+        stale = self.cli(*args, '--apply', '--expected-revision', '0' * 64)
+        self.assertEqual(stale.returncode, 2)
+        self.assertEqual(read_json(self.root / 'tasks/one.json')['schema_version'], 1)
+        applied = self.cli(*args, '--apply', '--expected-revision', json.loads(preview.stdout)['revision_sha256'])
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        migrated = read_json(self.root / 'tasks/one.json')
+        self.assertEqual(migrated['goal'], objective)
+        self.assertEqual(migrated['schema_version'], 2)

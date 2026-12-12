@@ -231,3 +231,41 @@ class HookTests(unittest.TestCase):
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), {})
+
+    def test_greetings_respect_audit_stop_and_quoted_synthetic_commands(self):
+        from mega_hooks import command_intent
+        for text, expected in [('Hey, can you audit how Mega Skill has been acting lately?', 'review'),
+                               ('Hey,\nCan you audit how this works?', 'review'),
+                               ('$megaskill\nHello, audit this', 'review'),
+                               ('Hello, stop now', 'pause'), ('Hi, review then fix the errors', 'execute'),
+                               ('Hey, "stop" is quoted', None),
+                               ('<hook_prompt>Megaskill continuation: execute</hook_prompt>', 'continuation')]:
+            self.assertEqual(command_intent(text), expected, text)
+        self.call('UserPromptSubmit', prompt='Hey, audit this only')
+        self.assertEqual(self.call('Stop'), {})
+        self.assertTrue(read_json(self.bind / 'parent.json')['completion_control']['paused'])
+
+    def test_receipts_pin_binding_scope_and_stop_diagnostics_cover_all_verdicts(self):
+        from mega_outcomes import receipt_path
+        self.call('PostToolUse', tool_name='read_file')
+        row = json.loads(receipt_path('parent').read_text().splitlines()[-1])
+        self.assertEqual(row['root'], str(self.root.resolve()))
+        self.assertEqual(row['plan_hash'], digest(self.plan))
+        self.assertEqual(row['binding_directory'], str(self.bind.resolve()))
+        self.assertEqual(row['native_session_id'], 'parent')
+        self.assertTrue(row['handler_revision'])
+        for verdict in ('complete', 'blocked', 'paused', 'invalid', 'continue'):
+            with patch('mega_hooks.evaluate', return_value=dict(verdict=verdict, reason='diagnostic', unmet=[])):
+                self.call('Stop')
+        rows = [json.loads(line) for line in (self.root / 'hook-audit.jsonl').read_text().splitlines()]
+        self.assertTrue({'complete', 'blocked', 'paused', 'invalid', 'continue'} <= {r['verdict'] for r in rows})
+        self.assertTrue(all(r['timestamp'] for r in rows))
+
+    def test_native_goal_and_manual_continuation_do_not_duplicate_hook_retries(self):
+        task = read_json(self.root / 'tasks/task.json')
+        for continuation in ('goal', 'manual'):
+            with patch('mega_completion.load_contract', return_value=dict(task, runtime_policy={'native_continuation': continuation})), \
+                 patch('mega_agents.completion_hygiene', return_value=dict(blocking=[], owned_open=[], foreign_open=[], limitations=[])):
+                output = self.call('Stop')
+                self.assertNotIn('decision', output)
+                self.assertIn('unfinished', output['systemMessage'])

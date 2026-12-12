@@ -23,6 +23,78 @@ def receipt(agent_id, status=None):
 
 
 class MegaAgentsTests(unittest.TestCase):
+    def task(self, version=1, **policy):
+        task = {"schema_version": version, "task_id": "task", "session_id": "parent"}
+        if version == 2:
+            task["runtime_policy"] = {"native_closure": "unavailable", "close_tool_available": False,
+                                      "native_continuation": "manual", **policy}
+        return task
+
+    def test_completion_hygiene_strict_versions_and_actual_receipt(self):
+        self.assign()
+        agents.complete(self.root, "task", "parent", "child")
+        for task in (self.task(), self.task(2, native_closure="required", close_tool_available=True)):
+            before = (self.root / "agents.json").read_bytes()
+            result = agents.completion_hygiene(self.root, task)
+            self.assertEqual(result["blocking"], ["child"])
+            self.assertEqual(result["foreign_open"], [])
+            self.assertIn("owner parent", result["limitations"][0])
+            self.assertEqual((self.root / "agents.json").read_bytes(), before)
+        agents.close(self.root, "task", "parent", "child", receipt("child"))
+        self.assertEqual(agents.completion_hygiene(self.root, self.task()),
+                         {"blocking": [], "owned_open": [], "foreign_open": [], "limitations": []})
+
+    def test_unavailable_close_reports_limitation_without_fabricated_receipt(self):
+        self.assign()
+        self.assertEqual(agents.completion_hygiene(self.root, self.task(2))["blocking"], ["child"])
+        agents.complete(self.root, "task", "parent", "child")
+        before = (self.root / "agents.json").read_bytes()
+        result = agents.completion_hygiene(self.root, self.task(2))
+        self.assertEqual(result["blocking"], [])
+        self.assertEqual(result["owned_open"][0]["status"], "completed")
+        self.assertNotIn("close_receipt", result["owned_open"][0])
+        self.assertIn("closure unverified", result["limitations"][0])
+        self.assertEqual((self.root / "agents.json").read_bytes(), before)
+
+    def test_foreign_parent_requires_handoff_in_both_versions(self):
+        self.assign(parent_session_id="old-parent")
+        for status in ("assigned", "completed"):
+            if status == "completed":
+                agents.complete(self.root, "task", "old-parent", "child")
+            for task in (self.task(), self.task(2)):
+                result = agents.completion_hygiene(self.root, task)
+                self.assertEqual(result["blocking"], ["child"])
+                self.assertEqual(result["owned_open"], [])
+                self.assertEqual(result["foreign_open"][0]["parent_session_id"], "old-parent")
+                self.assertIn("handoff", result["limitations"][0])
+                self.assertIn("old-parent", result["limitations"][0])
+
+    def test_hygiene_rejects_unknown_or_corrupt_state(self):
+        for task in (self.task(3), self.task(2, close_tool_available=True),
+                     self.task(2, native_continuation="permission"), self.task(2, unexpected=True)):
+            with self.assertRaises(ValueError):
+                agents.completion_hygiene(self.root, task)
+        self.assign()
+        path = self.root / "agents.json"
+        registry = json.loads(path.read_text())
+        registry["agents"][0]["status"] = "unknown"
+        path.write_text(json.dumps(registry))
+        with self.assertRaises(ValueError):
+            agents.completion_hygiene(self.root, self.task(2))
+        path.write_text("{")
+        with self.assertRaises(ValueError):
+            agents.completion_hygiene(self.root, self.task())
+
+    def test_post_spawn_task_name_native_identity_and_conflicts(self):
+        payload = self.tool_payload(tool="collaboration.spawn_agent", response={"task_name": "/root/worker"})
+        row = agents.observe(payload, self.root, "task")["agent"]
+        self.assertEqual(row["agent_id"], "/root/worker")
+        self.assertEqual(row["spawn_receipt"]["result"], {"task_name": "/root/worker"})
+        for key in ("agent_id", "agent_path"):
+            payload = self.tool_payload(response={"task_name": "/root/worker", key: "other"})
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                agents.observe(payload, self.root, "task")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
