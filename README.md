@@ -31,9 +31,27 @@
   <a href="https://github.com/Kassden/megaskill#execution-loop"><img alt="Execution loop" src="https://img.shields.io/badge/Loop-plan%20%7C%20execute%20%7C%20prove-7B61FF?style=for-the-badge"></a>
 </p>
 
-Megaskill is a high-rigor execution skill for AI coding agents. It turns a broad coding goal into a guarded, step-by-step execution loop with explicit acceptance criteria, regression guardrails, atomic commits, verification evidence, and a final done/blocked/not-done verdict.
+Megaskill helps agents preserve the user's full goal, finish authorized work and verify the actual result. It scales from a direct check for a small reversible change to a task contract, independent review and end-to-end readback for substantial execution.
 
-Use it when an agent needs to write a decision-complete plan for lower-level agents, prevent scope drift, execute iteratively, and prove the result with real checks instead of handing work back early.
+## Choose the Right Workflow
+
+| Request | Expected workflow |
+| --- | --- |
+| Audit or plan | Inspect usage/source evidence and deliver the findings or plan; no implicit implementation or persistent Goal. |
+| Small reversible change | Brief goal and edit surface, implement, relevant direct check/readback; avoid unrelated paperwork. |
+| Substantial or high-risk execution | Canonical plan, schema 2 original-request context and outcome assertions, fresh proof, actual independent reviewer, full-goal final gate. |
+
+A small auth/runtime/schema edit may still be high-risk. Preserve engineering, visual, numerical and document-quality checks appropriate to the actual requested artifact.
+
+## Native Goals, Reviewers and Hooks
+
+When a user explicitly requests a persistent native Goal (or an applicable standing instruction does), the agent discovers and calls the host's actual Goal tools, reads back the result and associates its exact full objective with the task. Codex may expose `goals.get_goal/create_goal/update_goal`; tool names and supported schemas are discovered at runtime. A skill invocation, task JSON or Python hook cannot itself invoke those model-native tools. Do not silently activate a persistent Goal for ordinary audits, plans or skill mentions.
+
+Substantial execution separately launches a real independent reviewer with the original request, constraints/defaults and coverage matrix. Schema 2 review assurance requires an observed native final result, reviewer lineage and current source hashes. A caller-written PASS report and role name are insufficient. Numerical correctness does not certify presentation quality or a complete engineering process.
+
+Hooks never deny tools or change native trust. Real registration is qualified against the next genuine tool-event receipt for the same session/task/root/plan/binding directory/revision; `runtime` exposes early `binding_qualified` without demanding a future Stop. Full prompt/tool/Stop coverage is reported separately. Use one continuation owner: native `goal` and `manual` modes suppress competing hook retries. If native closure is unavailable, declare that capability and retain completed child results with an explicit unverified-closure limitation. No receipt or native API is invented.
+
+See [runtime enforcement](references/runtime-enforcement.md), [subagent dispatch](references/subagent-dispatch.md) and [execution contract](references/execution-contract.md) for executable interfaces, schema compatibility and honest assurance levels.
 
 ## What It Provides
 
@@ -58,7 +76,7 @@ For UI, visual, browser, canvas, 3D, or game work, use the repo's existing brows
 
 ## SOTA And Standards Rule
 
-When building or adding a capability, Megaskill requires current SOTA, standards, and best-practices research before design and implementation. The plan must cover prior art, official docs/specs/platform guidance, mature libraries or built-in mechanisms, best-practice constraints to integrate, rejected approaches, and the resulting implementation decision.
+For substantial work or a design governed by external standards/APIs, research current standards, official guidance and existing mechanisms before implementation. A trivial reversible edit does not need a separate research document. The plan must cover prior art, official docs/specs/platform guidance, mature libraries or built-in mechanisms, best-practice constraints to integrate, rejected approaches, and the resulting implementation decision.
 
 The research is not decorative. The selected standard, official API, mature library, or project pattern must shape the implementation and tests.
 
@@ -88,7 +106,7 @@ The target shape is a third ledger beside ordered state and evidence:
 
 Decision records should stay small and structured: question, chosen option, rejected alternatives, evidence references, tradeoffs, reversibility, and self-critique. For UI work, this means the agent records why it chose tabs over a sidebar, a modal over an inline panel, or a compact control over a verbose one, then names what would prove that choice wrong.
 
-This is intentionally not implemented yet. It is the next design topic for Megaskill, with ADR-style prior art and agent self-reflection patterns as inputs.
+Decision records are implemented through `scripts/mega_decision.py`; see [decision-records.md](references/decision-records.md). Use them for material choices and preserved accepted decisions, rather than documenting every routine edit.
 
 ## Execution Loop
 
@@ -162,11 +180,13 @@ Restart Claude Code or start a new session, then ask Claude to use Megaskill for
 
 ## Quick Start
 
-Run commands from the Megaskill folder:
+For helper discovery, inspect the installed Megaskill folder:
 
 ```bash
 cd ~/.codex/skills/megaskill
 ```
+
+Run execution commands in the actual project workspace, using absolute helper paths when needed. The default task root is the current workspace's `.mega`; do not accidentally register the project in the skill checkout. Substantial execution registers with `--schema-version 2 --context CONTEXT.json --runtime-policy RUNTIME.json --acceptance ACCEPTANCE.json`; see the [complete registration example](references/runtime-enforcement.md#task-contract-and-actual-outcomes).
 
 Create a plan skeleton:
 
@@ -231,7 +251,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/mega_plan_dashboard.py PLAN.md \
   --no-open
 ```
 
-Example generated dashboard: [ordered-state-plan.html](</Users/milkingthesun/.codex/skills/megaskill/.mega/dashboards/ordered-state-plan.html>)
+Generated dashboards belong to the project workspace and are read views over the canonical plan and ledgers.
 
 Create a plan and dashboard together:
 
@@ -256,7 +276,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/mega_state.py final-gate \
   --verdict done
 ```
 
-For a blocked handoff, record a `kind=blocker` state event first, then run the same command with `--verdict blocked`. If the gate reports incomplete subphases and no blocker, the agent must continue instead of sending a final answer.
+For a blocked handoff, record a typed task blocker with external evidence, attempted alternatives and required resolution, plus the corresponding state event; then run the same command with `--verdict blocked`. Continue any independently executable obligations. If the gate reports incomplete subphases and no blocker, the agent must continue instead of sending a final answer.
 
 ## Example Goal And Research Plan
 
@@ -463,10 +483,20 @@ The hook retains completion retries without the inferred permission locks. Direc
 
 ### Outcome enforcement, not checkpoint certification
 
-Execute-mode registration now requires `--acceptance ACCEPTANCE.json`: pinned exact-text, JSON-value or independent-review assertions for every obligation. A successful command, screenshot file or CSS animation cannot substitute for the requested outcome. Report/review source hashes and proof coverage must be current. Existing tasks migrate explicitly with `mega_task.py acceptance`; migration revokes prior done receipts. Unfinished bound goals cannot silently be replaced by a smaller task.
+Execute-mode registration now requires `--acceptance ACCEPTANCE.json`: pinned exact-text, JSON-value or independent-review assertions for every obligation. A successful command, screenshot file or CSS animation cannot substitute for the requested outcome. Report/review source hashes and proof coverage must be current. Existing tasks replace acceptance explicitly with `mega_task.py acceptance`; replacement revokes prior done receipts. Task-schema migration uses the separate `migrate` preview/apply command. Unfinished bound goals cannot silently be replaced by a smaller task.
 
 `mega_task.py runtime --id TASK` is optional observer diagnostics. Missing hook coverage does not block normal work or explicit outcome verification. Use `final-gate --task TASK --root .mega` to verify results; add `--require-native-runtime` only when observer coverage is specifically required. See [outcome schemas and coverage limits](references/runtime-enforcement.md).
 
 Regression cases retain rejection of nonzero PCB routing counts, missing proof and rejected quality reviews. The disposable canary verifies review -> resume -> continuation, stale-lock removal, wrong-output rejection and successful completion. It does not install hooks or alter native trust or enablement settings.
 
-Roles are selected when useful: thinker, planner, executor, tester, verifier, with the parent as orchestrator. Three open children is the default limit. Completed children must be closed through Codex's native close tool before final handoff. Do not deploy a fixed six-agent chain or recursively fan out.
+Roles are selected when useful: thinker, planner, executor, tester, verifier, with the parent as orchestrator. Three open children is the default limit. Collect completed children and use Codex's native close tool when available, retaining its actual receipt. With an explicit schema 2 unavailable-closure policy, retain completed records and report native closure unverified; never invent a close result. Do not deploy a fixed six-agent chain or recursively fan out.
+
+## Validation and Evaluation
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 scripts/mega_eval.py validate --spec evals/evals.json
+python3 scripts/mega_hook_canary.py --workspace /fresh/empty/fixture-directory
+```
+
+The evaluator validates scenarios by default. Explicit fixture runs are protocol evidence; controlled model comparisons require isolated skill catalogs, helper paths, inputs and profiles. Unit/fixture success cannot establish native enforcement, historical efficacy or time/token savings. The canary's retired `--execute` flag is unsupported. New task readers support strict schema 1 and 2; unknown versions fail certification, and migration is explicit, dry-run-first and history preserving.

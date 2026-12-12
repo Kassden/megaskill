@@ -23,6 +23,78 @@ def receipt(agent_id, status=None):
 
 
 class MegaAgentsTests(unittest.TestCase):
+    def task(self, version=1, **policy):
+        task = {"schema_version": version, "task_id": "task", "session_id": "parent"}
+        if version == 2:
+            task["runtime_policy"] = {"native_closure": "unavailable", "close_tool_available": False,
+                                      "native_continuation": "manual", **policy}
+        return task
+
+    def test_completion_hygiene_strict_versions_and_actual_receipt(self):
+        self.assign()
+        agents.complete(self.root, "task", "parent", "child")
+        for task in (self.task(), self.task(2, native_closure="required", close_tool_available=True)):
+            before = (self.root / "agents.json").read_bytes()
+            result = agents.completion_hygiene(self.root, task)
+            self.assertEqual(result["blocking"], ["child"])
+            self.assertEqual(result["foreign_open"], [])
+            self.assertIn("owner parent", result["limitations"][0])
+            self.assertEqual((self.root / "agents.json").read_bytes(), before)
+        agents.close(self.root, "task", "parent", "child", receipt("child"))
+        self.assertEqual(agents.completion_hygiene(self.root, self.task()),
+                         {"blocking": [], "owned_open": [], "foreign_open": [], "limitations": []})
+
+    def test_unavailable_close_reports_limitation_without_fabricated_receipt(self):
+        self.assign()
+        self.assertEqual(agents.completion_hygiene(self.root, self.task(2))["blocking"], ["child"])
+        agents.complete(self.root, "task", "parent", "child")
+        before = (self.root / "agents.json").read_bytes()
+        result = agents.completion_hygiene(self.root, self.task(2))
+        self.assertEqual(result["blocking"], [])
+        self.assertEqual(result["owned_open"][0]["status"], "completed")
+        self.assertNotIn("close_receipt", result["owned_open"][0])
+        self.assertIn("closure unverified", result["limitations"][0])
+        self.assertEqual((self.root / "agents.json").read_bytes(), before)
+
+    def test_foreign_parent_requires_handoff_in_both_versions(self):
+        self.assign(parent_session_id="old-parent")
+        for status in ("assigned", "completed"):
+            if status == "completed":
+                agents.complete(self.root, "task", "old-parent", "child")
+            for task in (self.task(), self.task(2)):
+                result = agents.completion_hygiene(self.root, task)
+                self.assertEqual(result["blocking"], ["child"])
+                self.assertEqual(result["owned_open"], [])
+                self.assertEqual(result["foreign_open"][0]["parent_session_id"], "old-parent")
+                self.assertIn("handoff", result["limitations"][0])
+                self.assertIn("old-parent", result["limitations"][0])
+
+    def test_hygiene_rejects_unknown_or_corrupt_state(self):
+        for task in (self.task(3), self.task(2, close_tool_available=True),
+                     self.task(2, native_continuation="permission"), self.task(2, unexpected=True)):
+            with self.assertRaises(ValueError):
+                agents.completion_hygiene(self.root, task)
+        self.assign()
+        path = self.root / "agents.json"
+        registry = json.loads(path.read_text())
+        registry["agents"][0]["status"] = "unknown"
+        path.write_text(json.dumps(registry))
+        with self.assertRaises(ValueError):
+            agents.completion_hygiene(self.root, self.task(2))
+        path.write_text("{")
+        with self.assertRaises(ValueError):
+            agents.completion_hygiene(self.root, self.task())
+
+    def test_post_spawn_task_name_native_identity_and_conflicts(self):
+        payload = self.tool_payload(tool="collaboration.spawn_agent", response={"task_name": "/root/worker"})
+        row = agents.observe(payload, self.root, "task")["agent"]
+        self.assertEqual(row["agent_id"], "/root/worker")
+        self.assertEqual(row["spawn_receipt"]["result"], {"task_name": "/root/worker"})
+        for key in ("agent_id", "agent_path"):
+            payload = self.tool_payload(response={"task_name": "/root/worker", key: "other"})
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                agents.observe(payload, self.root, "task")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -489,6 +561,106 @@ print(json.dumps({'quota_reported_without_tool_lock': True, 'closed_from_previou
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(agents.open_agents(self.root, "task")[0]["status"], "assigned")
+
+
+    def test_explicit_handoff_recovers_completed_foreign_child_without_native_closure(self):
+        self.assign(parent_session_id='old-parent')
+        agents.complete(self.root, 'task', 'old-parent', 'child')
+        before = agents.completion_hygiene(self.root, self.task(2))
+        self.assertEqual(before['blocking'], ['child'])
+        moved = agents.handoff(self.root, 'task', 'old-parent', 'parent', 'child',
+                               'user authorized continuation in this thread', 'collect prior completed result')
+        self.assertEqual(moved['parent_session_id'], 'parent')
+        self.assertEqual(moved['native_parent_session_id'], 'old-parent')
+        self.assertEqual(moved['status'], 'completed')
+        self.assertNotIn('close_receipt', moved)
+        self.assertEqual(moved['handoff_history'][0]['from'], 'old-parent')
+        self.assertEqual(moved['handoff_history'][0]['to'], 'parent')
+        self.assertTrue(moved['handoff_history'][0]['timestamp'])
+        result = agents.completion_hygiene(self.root, self.task(2))
+        self.assertEqual(result['blocking'], [])
+        self.assertEqual(result['foreign_open'], [])
+        self.assertIn('closure unverified', result['limitations'][0])
+        self.assertEqual(agents.completion_hygiene(self.root, self.task())['blocking'], ['child'])
+        self.assertEqual(agents.list_agents(self.root, 'task', 'old-parent'), [])
+
+    def test_handoff_invalid_authority_identity_state_and_target_preserve_registry(self):
+        self.assign(parent_session_id='old-parent')
+        agents.complete(self.root, 'task', 'old-parent', 'child')
+        self.assign('other', parent_session_id='third-parent')
+        defaults = dict(root=self.root, task_id='task', from_parent_session_id='old-parent',
+                        to_parent_session_id='parent', agent_id='child', authority='explicit request', reason='collect result')
+        for change in (dict(authority=''), dict(reason='  '), dict(task_id='wrong'),
+                       dict(from_parent_session_id='wrong'), dict(agent_id='wrong'),
+                       dict(to_parent_session_id='old-parent'), dict(to_parent_session_id='child'),
+                       dict(to_parent_session_id='other')):
+            with self.subTest(change=change):
+                before = (self.root / 'agents.json').read_bytes()
+                with self.assertRaises(ValueError): agents.handoff(**dict(defaults, **change))
+                self.assertEqual((self.root / 'agents.json').read_bytes(), before)
+        for status in ('assigned', 'closed'):
+            self.assign(status, parent_session_id='old-parent')
+            if status == 'closed': agents.close(self.root, 'task', 'old-parent', status, receipt(status))
+            before = (self.root / 'agents.json').read_bytes()
+            with self.assertRaises(ValueError): agents.handoff(**dict(defaults, agent_id=status))
+            self.assertEqual((self.root / 'agents.json').read_bytes(), before)
+
+    def test_handoff_checks_target_quota_and_preserves_fixed_target_policy(self):
+        self.assign(parent_session_id='old-parent')
+        agents.complete(self.root, 'task', 'old-parent', 'child')
+        self.assign('target-child', max_open=1)
+        before = (self.root / 'agents.json').read_bytes()
+        with self.assertRaisesRegex(ValueError, 'quota'):
+            agents.handoff(self.root, 'task', 'old-parent', 'parent', 'child', 'user request', 'recover')
+        self.assertEqual((self.root / 'agents.json').read_bytes(), before)
+        agents.close(self.root, 'task', 'parent', 'target-child', receipt('target-child'))
+        moved = agents.handoff(self.root, 'task', 'old-parent', 'parent', 'child', 'user request', 'recover')
+        self.assertEqual(moved['max_open'], 1)
+        self.assertFalse(agents.check_spawn(self.root, 'task', 'parent')['allowed'])
+
+    def test_handoff_history_retains_native_parent_and_observes_actual_lifecycle(self):
+        self.assign(parent_session_id='original-native-parent')
+        agents.complete(self.root, 'task', 'original-native-parent', 'child')
+        agents.handoff(self.root, 'task', 'original-native-parent', 'middle-parent', 'child', 'request', 'recover')
+        moved = agents.handoff(self.root, 'task', 'middle-parent', 'parent', 'child', 'request', 'continue')
+        self.assertEqual(moved['native_parent_session_id'], 'original-native-parent')
+        self.assertEqual(len(moved['handoff_history']), 2)
+        event = dict(hook_event_name='SubagentStart', session_id='original-native-parent', agent_id='child')
+        self.assertTrue(agents.observe(event, self.root, 'task')['observed'])
+        self.assertEqual(agents.completion_hygiene(self.root, self.task(2))['blocking'], ['child'])
+        event['hook_event_name'] = 'SubagentStop'
+        agents.observe(event, self.root, 'task')
+        self.assertEqual(agents.completion_hygiene(self.root, self.task(2))['blocking'], [])
+        with self.assertRaisesRegex(ValueError, 'recursive'):
+            self.assign('original-native-parent', parent_session_id='unrelated')
+        # Only an actual native close result can move the transferred record to closed.
+        event = self.tool_payload(tool='close_agent', inputs={'target': 'child'},
+                                  response={'previous_status': {'completed': 'actual fixture result'}})
+        event['session_id'] = 'original-native-parent'
+        observed = agents.observe(event, self.root, 'task')['agent']
+        self.assertEqual(observed['status'], 'closed')
+        self.assertEqual(observed['parent_session_id'], 'parent')
+        self.assertEqual(observed['native_parent_session_id'], 'original-native-parent')
+
+    def test_handoff_cli_and_corrupt_history_fail_closed(self):
+        self.assign(parent_session_id='old-parent')
+        agents.complete(self.root, 'task', 'old-parent', 'child')
+        args = [sys.executable, str(SCRIPT), 'handoff', '--root', str(self.root), '--task-id', 'task',
+                '--agent-id', 'child', '--from-parent-session-id', 'old-parent',
+                '--to-parent-session-id', 'parent', '--authority', 'explicit request', '--reason', 'collect result']
+        result = subprocess.run(args, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['parent_session_id'], 'parent')
+        path = self.root / 'agents.json'; original = json.loads(path.read_text())
+        import copy
+        for mutation in ('from', 'to', 'authority', 'timestamp', 'native-parent'):
+            data = copy.deepcopy(original); row = data['agents'][0]
+            if mutation == 'native-parent': row['native_parent_session_id'] = 'invented'
+            else: row['handoff_history'][0][mutation] = '' if mutation in ('authority', 'timestamp') else 'invented'
+            path.write_text(json.dumps(data)); before = path.read_bytes()
+            with self.assertRaises(ValueError): agents.completion_hygiene(self.root, self.task(2))
+            self.assertEqual(path.read_bytes(), before)
+        path.write_text(json.dumps(original))
 
 
 if __name__ == "__main__":

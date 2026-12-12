@@ -1,12 +1,20 @@
 import subprocess
+import argparse
+from contextlib import redirect_stdout
+import io
+import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "scripts" / "mega_state.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import mega_agents
+import mega_state
 
 
 def run_state(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -19,6 +27,76 @@ def run_state(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 class MegaStateTests(unittest.TestCase):
+    def gate_fixture(self, directory, version=1):
+        root = directory / '.mega'
+        (root / 'tasks').mkdir(parents=True)
+        plan = directory / 'PLAN.md'
+        plan.write_text('plan')
+        task = {'schema_version': version, 'task_id': 'task', 'session_id': 'parent', 'plan': str(plan)}
+        if version == 2:
+            task['runtime_policy'] = {'native_closure': 'unavailable', 'close_tool_available': False,
+                                      'native_continuation': 'goal'}
+        (root / 'tasks/task.json').write_text(json.dumps(task))
+        args = argparse.Namespace(task='task', root=str(root), plan=str(plan), verdict='done',
+                                  require_native_runtime=False)
+        return root, args
+
+    def gate(self, args, verdict='complete'):
+        output = io.StringIO()
+        with patch('mega_completion.evaluate', return_value={'verdict': verdict, 'unmet': ['original']}), redirect_stdout(output):
+            status = mega_state.cmd_final_gate(args)
+        return status, output.getvalue()
+
+    def add_child(self, root, owner='parent'):
+        mega_agents.assign(root, 'task', owner, 'child', 'executor', 'bounded work', [], 'readback')
+
+    def test_task_gate_reports_foreign_owner_and_preserves_outcome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, args = self.gate_fixture(Path(tmp))
+            self.add_child(root, 'old-parent')
+            status, output = self.gate(args, 'blocked')
+            self.assertEqual(status, 1)
+            report = json.loads(output.splitlines()[0])
+            self.assertEqual(report['verdict'], 'unverified')
+            self.assertEqual(report['outcome']['verdict'], 'blocked')
+            self.assertEqual(report['outcome']['unmet'], ['original'])
+            self.assertEqual(report['completion_hygiene']['owned_open'], [])
+            self.assertIn('old-parent', output)
+            self.assertIn('handoff', output)
+
+    def test_task_gate_unavailable_close_is_truthful_and_outcome_stays_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, args = self.gate_fixture(Path(tmp), 2)
+            self.add_child(root)
+            self.assertEqual(self.gate(args)[0], 1)
+            mega_agents.complete(root, 'task', 'parent', 'child')
+            status, output = self.gate(args)
+            self.assertEqual(status, 0, output)
+            self.assertIn('closure unverified', output)
+            self.assertNotIn('close_receipt', output)
+            self.assertEqual(self.gate(args, 'executable')[0], 1)
+            args.require_native_runtime = True
+            with patch('mega_outcomes.runtime_status', return_value={'verified': False}):
+                status, output = self.gate(args)
+            self.assertEqual(status, 1)
+            report = json.loads(output.splitlines()[0])
+            self.assertEqual(report['verdict'], 'unverified')
+            self.assertEqual(report['outcome']['verdict'], 'complete')
+
+    def test_task_gate_strict_closure_and_corrupt_registry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, args = self.gate_fixture(Path(tmp))
+            self.add_child(root)
+            mega_agents.complete(root, 'task', 'parent', 'child')
+            self.assertEqual(self.gate(args)[0], 1)
+            receipt = {'tool': 'close_agent', 'arguments': {'target': 'child'}, 'result': {'status': 'shutdown'}}
+            mega_agents.close(root, 'task', 'parent', 'child', receipt)
+            self.assertEqual(self.gate(args)[0], 0)
+            (root / 'agents.json').write_text('{')
+            status, output = self.gate(args)
+            self.assertEqual(status, 1)
+            self.assertIn('invalid task contract', output)
+
     def test_records_and_summarizes_ordered_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)

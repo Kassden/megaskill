@@ -16,8 +16,13 @@ def nonempty_text(value):
 
 def validate_contract(task, root, task_id):
     """Validate persisted contracts and new registrations with the same rules."""
-    if not isinstance(task, dict) or type(task.get('schema_version')) is not int or task['schema_version'] != 1:
+    if not isinstance(task, dict) or type(task.get('schema_version')) is not int or task['schema_version'] not in (1, 2):
         raise ValueError('missing or unsupported task contract')
+    allowed = {'schema_version', 'task_id', 'root', 'plan', 'plan_hash', 'goal', 'mode', 'status',
+               'obligations', 'session_id', 'executor_sessions', 'acceptance', 'execution_authority',
+               'acceptance_authority', 'acceptance_reason', 'authority', 'lifecycle_reason',
+               'outcome_context', 'runtime_policy', 'native_goal'}
+    if set(task) - allowed: raise ValueError('unknown task contract fields')
     if task.get('task_id') != task_id or not nonempty_text(task.get('root')) or not Path(task['root']).is_absolute() or Path(task['root']).resolve() != Path(root).resolve():
         raise ValueError('task/workspace identity mismatch')
     if not isinstance(task.get('mode'), str) or task['mode'] not in MODES or not isinstance(task.get('status'), str) or task['status'] not in STATUSES:
@@ -34,6 +39,8 @@ def validate_contract(task, root, task_id):
     for obligation in obligations:
         if not isinstance(obligation, dict) or not nonempty_text(obligation.get('id')):
             raise ValueError('invalid obligation identity')
+        if set(obligation) - {'id', 'proof_kinds', 'depends_on'}:
+            raise ValueError('unknown obligation policy fields')
         oid = obligation['id']
         if oid in graph:
             raise ValueError('duplicate obligations')
@@ -57,6 +64,32 @@ def validate_contract(task, root, task_id):
     if 'acceptance' in task:
         from mega_outcomes import validate_acceptance
         validate_acceptance(task['acceptance'], graph)
+    if task['schema_version'] == 2:
+        from mega_outcomes import validate_outcome_context
+        validate_outcome_context(task.get('outcome_context'), graph)
+        policy = task.get('runtime_policy')
+        if (not isinstance(policy, dict) or set(policy) != {'native_closure', 'close_tool_available', 'native_continuation'}
+                or policy['native_closure'] not in ('required', 'unavailable')
+                or type(policy['close_tool_available']) is not bool
+                or policy['native_continuation'] not in ('hook', 'goal', 'manual')
+                or (policy['native_closure'] == 'unavailable' and policy['close_tool_available'])):
+            raise ValueError('invalid runtime policy')
+        if 'native_goal' in task:
+            goal = task['native_goal']
+            if (policy['native_continuation'] != 'goal' or not isinstance(goal, dict)
+                    or set(goal) != {'schema_version', 'thread_id', 'objective', 'status', 'source'}
+                    or type(goal.get('schema_version')) is not int or goal['schema_version'] != 1
+                    or not nonempty_text(goal.get('thread_id')) or goal.get('objective') != task['goal']
+                    or goal.get('status') not in ('active', 'paused', 'complete', 'blocked', 'budget_limited')):
+                raise ValueError('invalid native goal snapshot')
+            source = goal.get('source')
+            if (not isinstance(source, dict) or set(source) != {'path', 'sha256'}
+                    or not nonempty_text(source.get('path')) or not Path(source['path']).is_absolute()
+                    or not isinstance(source.get('sha256'), str) or len(source['sha256']) != 64
+                    or any(c not in '0123456789abcdef' for c in source['sha256'])):
+                raise ValueError('invalid native goal snapshot source')
+    elif any(key in task for key in ('outcome_context', 'runtime_policy', 'native_goal')):
+        raise ValueError('v2 fields require explicit migration')
     return task
 
 
@@ -185,7 +218,9 @@ def evaluate(root, task_id, require_outcomes=False):
         verdict, reason = 'invalid', 'unmet dependencies without an executable obligation or active blocker'
     if outcome_failures and executable:
         reason += '; ' + outcome_failures.get(executable[0], ['refresh current proof'])[0]
+    from mega_outcomes import review_assurance
     return {'verdict': verdict, 'reason': reason, 'unmet': unmet, 'executable': executable,
+            'review_assurance': review_assurance(task),
             'outcome_failures': outcome_failures,
             'assurance': 'outcome-checked' if task.get('acceptance') else 'artifact-only',
             'blocked': blockers, 'task_id': task_id, 'plan_hash': task['plan_hash']}

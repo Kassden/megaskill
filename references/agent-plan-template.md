@@ -1,12 +1,15 @@
 # Agent Plan Template
 
-Use this shape for lower-level agent plans.
+Use this shape for substantial execution and lower-level agent plans. Audit/plan-only requests and small reversible edits use the proportionate paths in SKILL.md; this template does not authorize implementation.
 
 ```markdown
 # <Plan Title>
 
 ## GOAL
 - <measurable end state>
+- Original request and explicit scope changes:
+- Requested deliverables, accepted decisions/defaults and authoritative source references:
+- Requirements mapped to exact obligation IDs; required inputs versus unfinished methods:
 
 ## Acceptance Criteria
 - <what proves success>
@@ -15,9 +18,12 @@ Use this shape for lower-level agent plans.
 - Task mode: plan/review/execute/monitor; execution must be authorized.
 - Exact obligation IDs and relevant proof artifacts:
 - Pinned actual-outcome assertions for every obligation (ACCEPTANCE.json), including independent review for qualitative criteria:
-- Actual session prompt/tool/Stop invocation proof and unsupported-host fallback:
+- Native Goal activation authority, actual readback and matching full objective (when requested):
+- Continuation owner: native Goal, optional hook or manual executor:
+- Actual binding qualification from a native tool event; prompt/tool/Stop coverage only when required:
+- Independent review dimensions, original-request hash and observed result source:
 - Material decisions requiring alternatives/self-critique and ADR promotion:
-- Delegated roles, allowed edit surfaces, and native close/readback requirements:
+- Delegated roles, allowed edit surfaces, collected results and actual native closure capability:
 
 ## Research
 - Built-in options:
@@ -118,7 +124,7 @@ Rules:
 - A root-cause baseline must inventory evidence, rank hypotheses, name missing evidence and uncertainty, declare the mutation boundary, and map every remediation to a proven or hypothesized failure class.
 - For multi-phase or multi-agent plans, include ordered state and dashboard fields or explicitly justify why the plan is too small to need them.
 - For execution, register exact obligations and use current linked test/readback proof. Stop hooks and final-gate must refer to the same contract. Record material decisions before consequential action, and promote durable accepted decisions to ADRs.
-- Delegate only useful independent work. Bound children, collect results, call native close_agent, and record closure receipts. No mandatory six-agent roster.
+- Delegate only useful independent work. Bound children and collect results. When native close_agent is exposed, call it and record actual closure receipts; otherwise declare the schema 2 capability policy, retain completed records and report native closure unverified. No mandatory six-agent roster.
 - Do not create a subphase without commit, tests, success criteria, planned touch files, and checklist.
 - Make every subphase independently valid unless explicitly impossible.
 - Name the exact evidence the lower-level agent must produce.

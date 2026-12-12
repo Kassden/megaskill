@@ -162,30 +162,37 @@ def cmd_final_gate(args: argparse.Namespace) -> int:
     if getattr(args, 'task', None):
         from mega_completion import evaluate
         from mega_store import read_json, safe_id
-        from mega_agents import open_agents
+        from mega_agents import completion_hygiene
         root = Path(args.root).resolve()
         try:
             contract = read_json(root / 'tasks' / (safe_id(args.task) + '.json'))
-        except (ValueError, OSError):
-            print('Mega final gate failed: invalid task contract.')
+            if not isinstance(contract, dict) or not isinstance(contract.get('plan'), str):
+                raise ValueError('invalid task contract')
+            hygiene = completion_hygiene(root, contract)
+        except (ValueError, OSError) as exc:
+            print(f'Mega final gate failed: invalid task contract or agent registry: {exc}')
             return 1
         if not contract or Path(contract['plan']).resolve() != Path(args.plan).resolve():
             print('Mega final gate failed: requested plan does not match task contract.')
             return 1
         parent = contract.get('session_id')
-        children = open_agents(root, args.task)
-        if children:
-            print('Mega final gate failed: owned children still require native closure receipts.')
-            return 1
         result = evaluate(Path(args.root), args.task, require_outcomes=True)
+        result['completion_hygiene'] = hygiene
+        if hygiene['blocking']:
+            print(json.dumps({'verdict': 'unverified', 'outcome': result,
+                              'completion_hygiene': hygiene}, sort_keys=True))
+            print('Mega final gate failed: child lifecycle recovery required. ' + ' '.join(hygiene['limitations']))
+            return 1
         if args.verdict == 'done' and getattr(args, 'require_native_runtime', False):
             if not parent:
+                print(json.dumps({'verdict': 'unverified', 'outcome': result}, sort_keys=True))
                 print('Mega final gate failed: task has no owning runtime session.')
                 return 1
             from mega_outcomes import runtime_status
             runtime = runtime_status(parent, task_id=args.task, root=root)
             if not runtime['verified']:
-                print(json.dumps({'verdict': 'unverified', 'runtime': runtime}, sort_keys=True))
+                print(json.dumps({'verdict': 'unverified', 'runtime': runtime,
+                                  'outcome': result}, sort_keys=True))
                 print('Mega final gate failed: actual session hook invocation is unverified.')
                 return 1
         valid = result['verdict'] == ('complete' if args.verdict == 'done' else 'blocked')
