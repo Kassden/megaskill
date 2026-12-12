@@ -110,3 +110,15 @@ python3 scripts/mega_task.py --root WORKSPACE/.mega migrate --id TASK \
 ```
 
 `migrate --goal "FULL OBJECTIVE" --native-goal FILE` can explicitly align the exact native objective under the same authority/reason. Rebind afterward to refresh session goal metadata. Migration preserves the original contract snapshot and event history, validates before writes, rejects stale previews and invalidates changed-policy proof. Unknown schemas fail certification. Old readers must reject schema 2; rollback preserves those records as unsupported rather than stripping or downgrading their meaning.
+
+## Explicit ownership handoff
+
+A completed unclosed foreign child can be collected through an explicit logical ownership handoff, rather than silent adoption:
+
+```sh
+python3 scripts/mega_agents.py handoff --root WORKSPACE/.mega --task-id TASK \
+  --agent-id ACTUAL_CHILD --from-parent-session-id OLD_OWNER \
+  --to-parent-session-id NEW_OWNER --authority "EXPLICIT AUTHORITY" --reason "COLLECTED RESULT AND RECOVERY"
+```
+
+Only an exact same-task completed record can move. Assigned/closed children, recursive ownership, absent authority and target-quota overflow fail before mutation. The history preserves authority, reason and native parent. Handoff changes registry responsibility, never the native thread's parent, closure or available host slots. A genuine resumed child becomes active/blocking again. Native closure, when exposed, still needs its actual result. An unavailable-close policy permits collected completed records with a visible unverified-closure limitation.
