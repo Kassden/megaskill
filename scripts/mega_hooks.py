@@ -26,8 +26,8 @@ def command_intent(prompt):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return None
-    text = re.sub(r'^(?:\$megaskill\s+|use megaskill\s+)', '', lines[0])
-    lead = r'^(?:(?:please|ok|okay|yes|now|can you|could you)\s*[, :]*\s*)*'
+    text = re.sub(r'^(?:\$megaskill\s+|use megaskill\s+)', '', ' '.join(lines))
+    lead = r'^(?:(?:please|hey|hi|hello|ok|okay|yes|now|can you|could you)\s*[, :]*\s*)*'
     # Direct limits pause automatic completion only; they never deny editing tools.
     direct_limit = r'(?:do not|don.t|never)\s+(?:execute|implement|edit|fix|repair|continue)\b'
     review_request = r'(?:(?:continue|resume)\s+(?:the\s+)?)?(?:review(?:ing)?|audit(?:ing)?|inspect(?:ing)?)\b'
@@ -103,19 +103,40 @@ def completion_stop(payload, state, path):
             or state.get('status_turn') or control.get('paused') or control.get('checkpoint')
             or native_permission not in (None, 'default', 'acceptEdits', 'dontAsk', 'bypassPermissions')
             or not state.get('task_id')):
+        if state.get('root') and state.get('task_id'):
+            append_jsonl(Path(state['root']) / 'hook-audit.jsonl', dict(event='Stop',
+                session_id=state.get('session_id'), task_id=state['task_id'],
+                timestamp=datetime.now(timezone.utc).isoformat(), verdict='paused',
+                reason='automatic continuation suppressed by current scheduling or native permission', unmet=[]))
         return {}
     root = Path(state['root']); task_id = state['task_id']
     result = evaluate(root, task_id, require_outcomes=True)
-    from mega_agents import open_agents, list_agents
-    children = [child for child in open_agents(root, task_id)
-                if child.get('parent_session_id') == state['session_id']]
-    if children and result['verdict'] != 'paused':
-        result = dict(verdict='continue', reason='collect results and close owned agents: ' +
-                      ', '.join(c['agent_id'] for c in children), unmet=['child-cleanup'])
+    from mega_agents import completion_hygiene, list_agents
+    from mega_completion import load_contract
+    try:
+        task = load_contract(root, task_id, check_plan=False)
+        hygiene = completion_hygiene(root, task)
+        if hygiene['blocking'] and result['verdict'] != 'paused':
+            result = dict(verdict='continue', reason='collect results and close owned agents or resolve explicit handoff: ' +
+                          ', '.join(row['agent_id'] for row in hygiene['owned_open'] if row['agent_id'] in hygiene['blocking']) +
+                          ('; explicit handoff required from another owner' if hygiene['foreign_open'] else ''), unmet=['child-cleanup'])
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        task = {}
+        result = dict(verdict='invalid', reason='completion hygiene unavailable: ' + str(exc), unmet=[])
+    audit = dict(event='Stop', session_id=state['session_id'], task_id=task_id,
+                 timestamp=datetime.now(timezone.utc).isoformat(), verdict=result['verdict'],
+                 reason=result['reason'], unmet=result.get('unmet', []))
+    append_jsonl(root / 'hook-audit.jsonl', audit)
     if result['verdict'] in ('complete', 'blocked', 'paused'):
         return {}
+    if task.get('runtime_policy', {}).get('native_continuation', 'hook') in ('goal', 'manual'):
+        return {'systemMessage': 'Megaskill task remains unfinished: ' + result['reason'] +
+                '. Continuation is delegated to the configured native goal or manual executor.'}
     events_path = root / 'tasks' / (task_id + '.events.jsonl')
-    records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()] if events_path.exists() else []
+    try:
+        records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()] if events_path.exists() else []
+    except (ValueError, OSError):
+        records = []  # Invalid ledgers cannot manufacture progress or suppress diagnostics.
     def current_proof(row):
         artifacts = row.get('artifacts')
         try:
@@ -146,17 +167,27 @@ def completion_stop(payload, state, path):
     state['completion_control'] = control
     atomic_json(path, state)
     append_jsonl(root / 'hook-audit.jsonl', dict(event='Stop', session_id=state['session_id'],
-        task_id=task_id, verdict=result['verdict'], reason=result['reason'], attempts=attempts))
+        task_id=task_id, timestamp=datetime.now(timezone.utc).isoformat(), verdict=result['verdict'],
+        reason=result['reason'], attempts=attempts, diagnostic='retry-budget'))
     if attempts > 3:
         return {'systemMessage': 'Megaskill task remains unfinished after unchanged retries and a diagnosis request. '
                 'Automatic retries are paused; an explicit continue or execute restarts them. No edit restriction was imposed.'}
-    reason = ('Megaskill continuation: ' + result['reason'] + '. Original goal: ' + state['goal'] +
+    reason = ('Megaskill continuation: ' + result['reason'] + '. Original goal: ' + task.get('goal', state['goal']) +
               '. Continue authorized work and verify actual outcomes. This retry grants no new permission.')
     if attempts == 3:
         reason += (' Repeated attempts show no new verified progress. Perform root-cause diagnosis, '
                    'inspect the controlling instructions and obtain independent review when useful; '
                    'change the approach instead of repeating the same failed attempt.')
     return {'decision':'block', 'reason':reason}
+
+
+def _bound_plan_hash(state):
+    if not state.get('root') or not state.get('task_id'): return None
+    try:
+        from mega_completion import load_contract
+        return load_contract(Path(state['root']), state['task_id'], check_plan=False)['plan_hash']
+    except (ValueError, KeyError, TypeError, OSError):
+        return None
 
 
 def handle(payload):
@@ -179,6 +210,8 @@ def handle(payload):
         turn_id=payload.get('turn_id'), agent_id=payload.get('agent_id'),
         timestamp=datetime.now(timezone.utc).isoformat(),
         handler_revision=handler_revision(), task_id=state.get('task_id'),
+        root=state.get('root'), plan_hash=_bound_plan_hash(state),
+        binding_directory=str(binding_root().resolve()),
         policy='completion-retry-with-user-unlock'))
     active_payload = dict(payload, session_id=sid)
     active_path = binding_root() / (sid + '.json')

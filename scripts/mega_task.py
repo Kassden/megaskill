@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Register scoped tasks and record verified acceptance outcomes."""
 import argparse
+import copy
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -15,7 +17,7 @@ def task_path(root, task_id):
     return Path(root) / 'tasks' / (safe_id(task_id) + '.json')
 
 
-def register(root, task_id, plan, goal, mode='execute', session=None, obligations=None, plan_validator=None, acceptance=None, replace_authority=None):
+def register(root, task_id, plan, goal, mode='execute', session=None, obligations=None, plan_validator=None, acceptance=None, replace_authority=None, schema_version=1, context=None, runtime_policy=None, native_goal=None):
     """API fixtures may omit plan_validator; the public CLI always supplies it."""
     root, plan = Path(root).resolve(), Path(plan).resolve()
     if not plan.is_file():
@@ -30,11 +32,16 @@ def register(root, task_id, plan, goal, mode='execute', session=None, obligation
             raise ValueError('plan requires nonempty unique subphase IDs')
         obligations = [{'id': oid, 'proof_kinds': ['test', 'readback'], 'depends_on': []} for oid in ids]
     path = task_path(root, task_id)
-    contract = {'schema_version': 1, 'task_id': safe_id(task_id), 'root': str(root),
+    contract = {'schema_version': schema_version, 'task_id': safe_id(task_id), 'root': str(root),
                 'plan': str(plan), 'plan_hash': digest(plan), 'goal': goal, 'mode': mode,
                 'status': 'active', 'obligations': obligations, 'session_id': session}
     if acceptance is not None:
         contract['acceptance'] = acceptance
+    if schema_version == 2:
+        contract.update(outcome_context=context, runtime_policy=runtime_policy)
+        if native_goal is not None: contract['native_goal'] = native_goal
+    elif any(value is not None for value in (context, runtime_policy, native_goal)):
+        raise ValueError('v2 inputs require schema version 2')
     validate_contract(contract, root, task_id)
     if session:
         check_binding_replacement(root, task_id, session, replace_authority)
@@ -112,7 +119,7 @@ def event(root, task_id, kind, oid='', **fields):
         if not isinstance(fields.get('reason'), str) or not isinstance(fields.get('unmet'), list) or any(not isinstance(v, str) for v in fields['unmet']):
             raise ValueError('stop decision requires reason and unmet IDs')
         record = dict(fields, event_id='evt-' + uuid4().hex, task_id=task_id,
-                      plan_hash=task.get('plan_hash'), obligation_id='', kind=kind)
+                      plan_hash=task.get('plan_hash'), obligation_id='', kind=kind, timestamp=datetime.now(timezone.utc).isoformat())
         append_jsonl(Path(root) / 'tasks' / (task_id + '.events.jsonl'), record)
         return record
     task = load_contract(root, task_id, executable=True)
@@ -127,9 +134,80 @@ def event(root, task_id, kind, oid='', **fields):
     if kind == 'blocked':
         validate_blocker(fields)
     record = dict(fields, event_id='evt-' + uuid4().hex, task_id=task_id,
-                  plan_hash=task['plan_hash'], obligation_id=oid, kind=kind)
+                  plan_hash=task['plan_hash'], obligation_id=oid, kind=kind, timestamp=datetime.now(timezone.utc).isoformat())
     append_jsonl(Path(root) / 'tasks' / (task_id + '.events.jsonl'), record)
     return record
+
+
+
+def revise_contract(root, task_id, reason, authority, obligations=None, acceptance=None,
+                    context=None, runtime_policy=None, native_goal=None, migrate=False, apply=False, expected=None, goal=None):
+    """Build and validate the whole revision before writes; migration requires a pinned preview."""
+    if not isinstance(reason, str) or not reason.strip() or not isinstance(authority, str) or not authority.strip():
+        raise ValueError('revision requires explicit authority and reason')
+    path = task_path(root, task_id)
+    with locked(path.with_suffix('.lock')):
+        original = load_contract(root, task_id, check_plan=False)
+        candidate = copy.deepcopy(original)
+        from mega_plan_check import validate
+        errors = validate(Path(candidate['plan']).read_text())
+        if errors: raise ValueError('invalid revised plan: ' + '; '.join(errors))
+        ids = re.findall(r'^###\s+Subphase\s+(\d+(?:\.\d+)+):', Path(candidate['plan']).read_text(), re.M)
+        if not ids or len(ids) != len(set(ids)): raise ValueError('invalid revised plan obligations')
+        if obligations is None:
+            old = {o['id']: o for o in original['obligations']}
+            if set(ids) != set(old): raise ValueError('changed obligation IDs require explicit --obligations and --acceptance')
+            candidate['obligations'] = [old[oid] for oid in ids]
+        else:
+            candidate['obligations'] = obligations
+            if not isinstance(obligations, list) or set(o.get('id') for o in obligations if isinstance(o, dict)) != set(ids):
+                raise ValueError('explicit obligations must match revised plan IDs')
+            if {o['id'] for o in original['obligations']} != set(ids) and acceptance is None:
+                raise ValueError('changed obligation IDs require explicit acceptance')
+        if acceptance is not None: candidate['acceptance'] = acceptance
+        candidate['plan_hash'] = digest(candidate['plan'])
+        if goal is not None:
+            if not migrate: raise ValueError('goal revisions require explicit migration')
+            candidate['goal'] = goal
+        if migrate:
+            if original['schema_version'] != 1: raise ValueError('migration requires a v1 task')
+            candidate.update(schema_version=2, outcome_context=context, runtime_policy=runtime_policy)
+        elif context is not None or runtime_policy is not None:
+            if candidate['schema_version'] != 2: raise ValueError('use explicit migration for v2 fields')
+            if context is not None: candidate['outcome_context'] = context
+            if runtime_policy is not None: candidate['runtime_policy'] = runtime_policy
+        if native_goal is not None: candidate['native_goal'] = native_goal
+        validate_contract(candidate, root, task_id)
+        changed = sorted(key for key in set(original) | set(candidate) if original.get(key) != candidate.get(key))
+        import hashlib
+        fingerprint = hashlib.sha256(json.dumps({'original': original, 'candidate': candidate}, sort_keys=True).encode()).hexdigest()
+        report = {'task_id': task_id, 'changed_fields': changed, 'revision_sha256': fingerprint,
+                  'requires_fresh_proof': bool(changed), 'dry_run': not apply,
+                  'changes': {key: {'before': original.get(key), 'after': candidate.get(key)} for key in changed}}
+        if not apply: return report
+        if migrate and expected != fingerprint: raise ValueError('migration requires --expected-revision from a current dry run')
+        if changed:
+            # Keep the original contract and complete event history; invalidate before swapping policy.
+            append_jsonl(Path(root) / 'tasks' / (task_id + '.revisions.jsonl'),
+                         {'timestamp': datetime.now(timezone.utc).isoformat(), 'original': original,
+                          'changed_fields': changed, 'authority': authority, 'reason': reason, 'revision_sha256': fingerprint})
+            for obligation in original['obligations']:
+                append_jsonl(Path(root) / 'tasks' / (task_id + '.events.jsonl'),
+                    dict(event_id='evt-' + uuid4().hex, task_id=task_id, plan_hash=original['plan_hash'],
+                         obligation_id=obligation['id'], kind='edit', reason='contract revision: ' + reason,
+                         timestamp=datetime.now(timezone.utc).isoformat()))
+            candidate.update(authority=authority, lifecycle_reason=reason)
+            atomic_json(path, candidate)
+        return report
+
+
+def redacted_failure(output, limit=4096):
+    """Keep useful failure context without common credential values or unbounded logs."""
+    output = re.sub(r'(?i)(authorization\s*:\s*(?:bearer\s+)?|(?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s,;]+', r'\1[REDACTED]', output)
+    output = re.sub(r'''(?i)([\"'](?:api[_-]?key|token|password|secret)[\"']\s*:\s*[\"'])[^\"'\n]*''', r'\1[REDACTED]', output)
+    output = re.sub(r'(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*', 'Bearer [REDACTED]', output)
+    output = re.sub(r'(?i)https?://[^\s/@:]+:[^\s/@]+@', 'https://[REDACTED]@', output)
+    return output[:limit]
 
 
 def main():
@@ -138,6 +216,8 @@ def main():
     sub = p.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('register'); r.add_argument('--id', required=True); r.add_argument('--plan', required=True)
     r.add_argument('--goal', required=True); r.add_argument('--session'); r.add_argument('--mode', choices=['execute', 'plan', 'review', 'monitor'], default='execute')
+    r.add_argument('--schema-version', type=int, choices=[1, 2], default=1)
+    r.add_argument('--context', type=Path); r.add_argument('--runtime-policy', type=Path); r.add_argument('--native-goal', type=Path)
     r.add_argument('--obligations', help='JSON file containing explicit proof policies/dependencies')
     r.add_argument('--acceptance', type=Path, help='JSON mapping each obligation to pinned outcome assertions; required for execution')
     r.add_argument('--replace-authority', help='explicit user authority to replace an unfinished bound goal')
@@ -146,13 +226,19 @@ def main():
     rt = sub.add_parser('runtime'); rt.add_argument('--id', required=True); rt.add_argument('--session')
     au = sub.add_parser('authorize'); au.add_argument('--id', required=True)
     au.add_argument('--authority', required=True); au.add_argument('--turn-id')
-    for name in ('show', 'evaluate', 'bind', 'pause', 'cancel', 'resume', 'reconcile'):
+    for name in ('show', 'evaluate', 'bind', 'pause', 'cancel', 'resume', 'reconcile', 'migrate'):
         c = sub.add_parser(name); c.add_argument('--id', required=True)
         if name == 'bind':
             c.add_argument('--session', required=True)
             c.add_argument('--replace-authority')
-        if name in ('pause', 'cancel', 'resume', 'reconcile'): c.add_argument('--reason', required=True)
-        if name == 'reconcile': c.add_argument('--authority', required=True, help='user authority for changed acceptance')
+        if name in ('pause', 'cancel', 'resume', 'reconcile', 'migrate'): c.add_argument('--reason', required=True)
+        if name in ('reconcile', 'migrate'):
+            c.add_argument('--authority', required=True, help='explicit user authority for revision')
+            c.add_argument('--obligations', type=Path); c.add_argument('--acceptance', type=Path)
+            c.add_argument('--context', type=Path); c.add_argument('--runtime-policy', type=Path); c.add_argument('--native-goal', type=Path)
+            c.add_argument('--dry-run', action='store_true'); c.add_argument('--apply', action='store_true')
+            c.add_argument('--expected-revision')
+            if name == 'migrate': c.add_argument('--goal')
     proof = sub.add_parser('prove'); proof.add_argument('--id', required=True); proof.add_argument('--obligation', required=True)
     proof.add_argument('--kind', choices=['test', 'readback'], required=True); proof.add_argument('--artifact', action='append', required=True)
     proof.add_argument('command', nargs=argparse.REMAINDER)
@@ -179,7 +265,10 @@ def main():
             if a.acceptance and not isinstance(read_json(a.acceptance), dict):
                 raise ValueError('acceptance file must contain an outcome assertion object')
             out = register(root, a.id, a.plan, a.goal, a.mode, a.session, obligations, plan_validator=validate,
-                           acceptance=read_json(a.acceptance) if a.acceptance else None, replace_authority=a.replace_authority)
+                           acceptance=read_json(a.acceptance) if a.acceptance else None, replace_authority=a.replace_authority,
+                           schema_version=a.schema_version, context=read_json(a.context) if a.context else None,
+                           runtime_policy=read_json(a.runtime_policy) if a.runtime_policy else None,
+                           native_goal=read_json(a.native_goal) if a.native_goal else None)
         elif a.cmd == 'authorize':
             out = authorize(root, a.id, a.authority, a.turn_id)
         elif a.cmd == 'runtime':
@@ -195,6 +284,7 @@ def main():
                 task = load_contract(root, a.id, executable=True)
                 task['acceptance'] = validate_acceptance(read_json(a.file), [o['id'] for o in task['obligations']])
                 task['acceptance_authority'] = a.authority; task['acceptance_reason'] = a.reason
+                validate_contract(task, root, a.id)
                 # Invalidate before changing policy; a crash cannot carry old completion forward.
                 for obligation in task['obligations']:
                     event(root, a.id, 'edit', obligation['id'], reason='outcome acceptance revision: ' + a.reason)
@@ -205,21 +295,23 @@ def main():
         elif a.cmd == 'evaluate':
             out = evaluate(root, a.id, require_outcomes=True); print(json.dumps(out)); return 0 if out['verdict'] in ('complete', 'blocked', 'paused') else 1
         elif a.cmd == 'show': out = read_json(task_path(root, a.id))
-        elif a.cmd in ('pause', 'cancel', 'resume', 'reconcile'):
+        elif a.cmd in ('reconcile', 'migrate'):
+            if a.apply and a.dry_run: raise ValueError('choose --apply or --dry-run')
+            out = revise_contract(root, a.id, a.reason, a.authority,
+                obligations=read_json(a.obligations) if a.obligations else None,
+                acceptance=read_json(a.acceptance) if a.acceptance else None,
+                context=read_json(a.context) if a.context else None,
+                runtime_policy=read_json(a.runtime_policy) if a.runtime_policy else None,
+                native_goal=read_json(a.native_goal) if a.native_goal else None,
+                migrate=a.cmd == 'migrate', apply=a.apply or (a.cmd == 'reconcile' and not a.dry_run),
+                expected=a.expected_revision, goal=getattr(a, 'goal', None))
+        elif a.cmd in ('pause', 'cancel', 'resume'):
             path = task_path(root, a.id)
             with locked(path.with_suffix('.lock')):
-                out = read_json(path)
-                if not out: raise ValueError('task missing')
-                if a.cmd == 'reconcile':
-                    # No implicit proof carry-forward across changed plans.
-                    ids = re.findall(r'^###\s+Subphase\s+(\d+(?:\.\d+)+):', Path(out['plan']).read_text(), re.M)
-                    if not ids or len(ids) != len(set(ids)): raise ValueError('invalid revised plan')
-                    out['plan_hash'] = digest(out['plan']); out['authority'] = a.authority
-                    out['obligations'] = [{'id': oid, 'proof_kinds': ['test', 'readback'], 'depends_on': []} for oid in ids]
-                    if 'acceptance' in out and set(out['acceptance']) != set(ids):
-                        del out['acceptance']
-                else: out['status'] = {'pause':'paused', 'cancel':'cancelled', 'resume':'active'}[a.cmd]
-                out['lifecycle_reason'] = a.reason; atomic_json(path, out)
+                out = load_contract(root, a.id, check_plan=False)
+                out['status'] = {'pause':'paused', 'cancel':'cancelled', 'resume':'active'}[a.cmd]
+                out['lifecycle_reason'] = a.reason
+                atomic_json(path, out)
         elif a.cmd == 'prove':
             task = load_contract(root, a.id, executable=True)
             obligation = next((o for o in task['obligations'] if o['id'] == a.obligation), None)
@@ -234,7 +326,7 @@ def main():
             after = {str(path): digest(path) for path in paths if path.is_file()}
             code = result.returncode if before == after else 1
             out = event(root, a.id, 'proof', a.obligation, proof_kind=a.kind, exit_code=code,
-                        command=cmd, artifacts=after, output_hash=__import__('hashlib').sha256((result.stdout+result.stderr).encode()).hexdigest())
+                        command=cmd, artifacts=after, failure_output=redacted_failure(result.stdout + result.stderr) if code else None, output_hash=__import__('hashlib').sha256((result.stdout+result.stderr).encode()).hexdigest())
             print(json.dumps(out)); return 0 if code == 0 else 1
         elif a.cmd == 'done': out = event(root, a.id, 'done', a.obligation, proof_ids=a.proof)
         else:

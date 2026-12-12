@@ -222,6 +222,56 @@ def open_agents(root: Path, task_id: str) -> list:
             if row["task_id"] == task_id and row["status"] != "closed"]
 
 
+def completion_hygiene(root: Path, task: dict) -> dict:
+    """Resolve lifecycle assurance without changing ownership or inventing receipts.
+
+    Completion and native closure are separate facts. Foreign records require
+    their recorded owner's handoff even when a completed result is available.
+    """
+    if not isinstance(task, dict):
+        raise ValueError("task contract must be an object")
+    task_id = _text(task.get("task_id"), "task_id")
+    version = task.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unsupported task schema_version")
+    unavailable = False
+    if version == 2:
+        policy = task.get("runtime_policy")
+        if (not isinstance(policy, dict) or set(policy) != {
+                "native_closure", "close_tool_available", "native_continuation"}
+                or policy["native_closure"] not in ("required", "unavailable")
+                or type(policy["close_tool_available"]) is not bool
+                or policy["native_continuation"] not in ("hook", "goal", "manual")
+                or (policy["native_closure"] == "unavailable"
+                    and policy["close_tool_available"])):
+            raise ValueError("invalid task runtime_policy")
+        unavailable = policy["native_closure"] == "unavailable"
+    parent = task.get("session_id")
+    if parent is not None:
+        _text(parent, "session_id")
+    records = open_agents(root, task_id)
+    owned = [row for row in records if row["parent_session_id"] == parent]
+    foreign = [row for row in records if row["parent_session_id"] != parent]
+    blocking, limitations = [], []
+    for row in owned:
+        identity = f'{row["agent_id"]} (owner {row["parent_session_id"]})'
+        if unavailable and row["status"] == "completed":
+            limitations.append(f"Native closure unverified for {identity}: completed result retained; close tool unavailable.")
+        else:
+            blocking.append(row["agent_id"])
+            action = ("collect its result before completion; native closure remains unverified"
+                      if unavailable else "collect its result and obtain an actual native close receipt")
+            limitations.append(f"Child {identity} requires recovery: {action}.")
+    for row in foreign:
+        blocking.append(row["agent_id"])
+        limitations.append(
+            f'Foreign child {row["agent_id"]} belongs to {row["parent_session_id"]}; '
+            f'current owner {parent or "unbound"} must obtain explicit handoff from that owner '
+            'and reconcile its result and native closure. Ownership was not transferred.')
+    return {"blocking": blocking, "owned_open": owned, "foreign_open": foreign,
+            "limitations": limitations}
+
+
 def _change(root: Path, task_id: str, parent_session_id: str, agent_id: str,
             receipt: dict | None = None) -> dict:
     _owner(task_id, parent_session_id)
@@ -287,13 +337,14 @@ def _observe_tool(payload: dict, root: Path, task_id: str, parent: str) -> dict:
         proof = {"tool": raw_tool, "arguments": inputs, "result": response}
         row = close(root, task_id, parent, agent_id, proof)
         return {"observed": True, "agent": row}
-    if "agent_id" not in response and "agent_path" not in response:
+    identities = [response[key] for key in ("agent_id", "agent_path", "task_name") if key in response]
+    if not identities:
         return {"observed": False, "reason": "spawn response has no child ID"}
     if any(key in response for key in ("error", "isError")):
         raise ValueError("spawn response contains error fields")
-    if 'agent_id' in response and 'agent_path' in response and response['agent_id'] != response['agent_path']:
+    if any(identity != identities[0] for identity in identities):
         raise ValueError('ambiguous spawned agent identity')
-    agent_id = _text(response.get('agent_id', response.get('agent_path')), "spawned agent_id")
+    agent_id = _text(identities[0], "spawned agent_id")
     with _transaction(root) as data:
         existing = next((row for row in data["agents"] if row["agent_id"] == agent_id), None)
         if existing is not None:
