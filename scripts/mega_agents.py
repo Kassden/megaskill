@@ -104,6 +104,25 @@ def _read(root: Path) -> dict:
             _receipt(row.get("close_receipt"), row["agent_id"])
         elif "close_receipt" in row:
             raise ValueError("open child has a close receipt")
+    for row in data["agents"]:
+        if 'handoff_history' in row or 'native_parent_session_id' in row:
+            native_parent = _text(row.get('native_parent_session_id'), 'native_parent_session_id')
+            history = row.get('handoff_history')
+            if not isinstance(history, list) or not history:
+                raise ValueError('handoff requires nonempty ownership history')
+            previous = native_parent
+            for entry in history:
+                if not isinstance(entry, dict) or set(entry) != {'from', 'to', 'authority', 'reason', 'timestamp'}:
+                    raise ValueError('invalid handoff history')
+                for field in ('from', 'to', 'authority', 'reason', 'timestamp'):
+                    _text(entry.get(field), 'handoff ' + field)
+                if entry['from'] != previous or entry['from'] == entry['to'] or entry['to'] in ids:
+                    raise ValueError('invalid logical ownership handoff chain')
+                when = datetime.fromisoformat(entry['timestamp'])
+                if when.tzinfo is None: raise ValueError('handoff timestamp requires timezone')
+                previous = entry['to']
+            if previous != row['parent_session_id'] or native_parent in ids:
+                raise ValueError('handoff ownership/native parent mismatch')
     if any(row["parent_session_id"] in ids for row in data["agents"]):
         raise ValueError("registry contains recursive ownership")
     return data
@@ -177,6 +196,7 @@ def assign(root: Path, task_id: str, parent_session_id: str, agent_id: str,
     with _transaction(root) as data:
         if agent_id == parent_session_id or any(
             row["agent_id"] == parent_session_id or row["parent_session_id"] == agent_id
+            or row.get("native_parent_session_id") == agent_id
             for row in data["agents"]
         ):
             raise ValueError("recursive spawning/self-ownership is forbidden")
@@ -272,6 +292,42 @@ def completion_hygiene(root: Path, task: dict) -> dict:
             "limitations": limitations}
 
 
+
+def handoff(root: Path, task_id: str, from_parent_session_id: str,
+            to_parent_session_id: str, agent_id: str, authority: str, reason: str) -> dict:
+    """Explicitly transfer logical responsibility for a collected child result.
+
+    This records caller-supplied authority, not native delegation or authentication.
+    Native parent lineage and native receipts remain unchanged.
+    """
+    _owner(task_id, from_parent_session_id)
+    _text(to_parent_session_id, 'to_parent_session_id')
+    _text(agent_id, 'agent_id')
+    _text(authority, 'authority'); _text(reason, 'reason')
+    if from_parent_session_id == to_parent_session_id:
+        raise ValueError('handoff requires a different logical parent')
+    with _transaction(root) as data:
+        row = next((row for row in _owned(data, task_id, from_parent_session_id)
+                    if row['agent_id'] == agent_id), None)
+        if row is None:
+            raise ValueError('handoff child must match exact task and current parent')
+        if row['status'] != 'completed':
+            raise ValueError('handoff requires a completed, unclosed child result')
+        if any(other['agent_id'] == to_parent_session_id for other in data['agents']):
+            raise ValueError('self/recursive handoff target is forbidden')
+        target = _spawn_check(data, task_id, to_parent_session_id)
+        if not target['allowed']:
+            raise ValueError(target['reason'])
+        # All failure-prone checks precede mutation; transaction preserves bytes on error.
+        previous_native_parent = row.get('native_parent_session_id', from_parent_session_id)
+        entry = {'from': from_parent_session_id, 'to': to_parent_session_id,
+                 'authority': authority, 'reason': reason, 'timestamp': datetime.now(timezone.utc).isoformat()}
+        row.update(parent_session_id=to_parent_session_id,
+                   native_parent_session_id=previous_native_parent, max_open=target['max_open'],
+                   handoff_history=[*row.get('handoff_history', []), entry])
+    return row
+
+
 def _change(root: Path, task_id: str, parent_session_id: str, agent_id: str,
             receipt: dict | None = None) -> dict:
     _owner(task_id, parent_session_id)
@@ -332,10 +388,13 @@ def _observe_tool(payload: dict, root: Path, task_id: str, parent: str) -> dict:
         if len(targets) != 1:
             raise ValueError("ambiguous or missing close target/id arguments")
         agent_id = _text(targets[0], "close target")
-        if not any(row["agent_id"] == agent_id for row in list_agents(root, task_id, parent)):
+        owned = next((row for row in _read(root)['agents'] if row['task_id'] == task_id
+                      and row['agent_id'] == agent_id and parent in
+                      (row['parent_session_id'], row.get('native_parent_session_id'))), None)
+        if owned is None:
             return {"observed": False, "reason": "child not owned"}
         proof = {"tool": raw_tool, "arguments": inputs, "result": response}
-        row = close(root, task_id, parent, agent_id, proof)
+        row = close(root, task_id, owned["parent_session_id"], agent_id, proof)
         return {"observed": True, "agent": row}
     identities = [response[key] for key in ("agent_id", "agent_path", "task_name") if key in response]
     if not identities:
@@ -348,11 +407,11 @@ def _observe_tool(payload: dict, root: Path, task_id: str, parent: str) -> dict:
     with _transaction(root) as data:
         existing = next((row for row in data["agents"] if row["agent_id"] == agent_id), None)
         if existing is not None:
-            if existing["task_id"] != task_id or existing["parent_session_id"] != parent:
+            if existing["task_id"] != task_id or existing.get("native_parent_session_id", existing["parent_session_id"]) != parent:
                 return {"observed": False, "reason": "child not owned"}
             # A delayed spawn result must not erase assignment, completion, or closure.
             return {"observed": True, "agent": existing}
-        if agent_id == parent or any(row["parent_session_id"] == agent_id for row in data["agents"]):
+        if agent_id == parent or any(agent_id in (row["parent_session_id"], row.get("native_parent_session_id")) for row in data["agents"]):
             raise ValueError("recursive spawning/self-ownership is forbidden")
         check = _spawn_check(data, task_id, parent)
         if "open_count" not in check:
@@ -392,10 +451,13 @@ def observe(payload: dict, root: Path, task_id: str) -> dict:
     if event == "PostToolUse":
         return _observe_tool(payload, root, task_id, parent)
     agent_id = _text(payload.get("agent_id"), "agent_id")
-    if not any(row["agent_id"] == agent_id for row in list_agents(root, task_id, parent)):
+    def native_match(row):
+        return (row['task_id'] == task_id and row['agent_id'] == agent_id
+                and row.get('native_parent_session_id', row['parent_session_id']) == parent)
+    if not any(native_match(row) for row in _read(root)['agents']):
         return {"observed": False, "reason": "child not owned"}
     with _transaction(root) as data:
-        row = next(row for row in _owned(data, task_id, parent) if row["agent_id"] == agent_id)
+        row = next(row for row in data['agents'] if native_match(row))
         if row["status"] == "closed":
             return {"observed": False, "reason": "child already closed"}
         row["status"] = "assigned" if event == "SubagentStart" else "completed"
@@ -408,13 +470,18 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("roles", help="on-demand responsibilities; no mandatory roster")
-    for name in ("assign", "list", "complete", "close", "cleanup"):
+    for name in ("assign", "list", "complete", "close", "cleanup", "handoff"):
         command = sub.add_parser(name)
         command.add_argument("--root", type=Path, default=Path.cwd() / ".mega",
                              help="registry directory (workspace/.mega)")
         command.add_argument("--task-id", required=True)
-        command.add_argument("--parent-session-id", required=True)
-        if name in {"assign", "complete", "close"}:
+        if name == 'handoff':
+            command.add_argument('--from-parent-session-id', required=True)
+            command.add_argument('--to-parent-session-id', required=True)
+            command.add_argument('--authority', required=True); command.add_argument('--reason', required=True)
+        else:
+            command.add_argument("--parent-session-id", required=True)
+        if name in {"assign", "complete", "close", "handoff"}:
             command.add_argument("--agent-id", required=True)
         if name == "assign":
             command.add_argument("--role", choices=ROLES, required=True)
@@ -436,7 +503,7 @@ def main(argv=None) -> int:
                 args["receipt"] = json.loads(sys.stdin.read() if str(path) == "-"
                                              else path.read_text(encoding="utf-8"))
             result = {"assign": assign, "list": list_agents, "complete": complete,
-                      "close": close, "cleanup": cleanup}[name](**args)
+                      "close": close, "cleanup": cleanup, "handoff": handoff}[name](**args)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (ValueError, OSError) as exc:
