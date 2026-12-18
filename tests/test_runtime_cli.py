@@ -143,3 +143,13 @@ class RuntimeCliTests(unittest.TestCase):
             if pid is not None:
                 try:os.kill(pid,signal.SIGTERM)
                 except ProcessLookupError:pass
+
+    def test_repeated_success_and_failures_bound_logs_capsules_and_scratch(self):
+        import mega_artifacts
+        for index in range(20):
+            report=self.run_job('import pathlib,sys; (pathlib.Path(sys.argv[1])/"log").write_bytes(b"x"*4096); sys.exit(1 if '+str(index)+'%2 else 0)')
+            self.assertEqual(report['failed'],bool(index%2))
+            self.assertFalse(Path(report['scratch']).exists())
+        self.assertEqual(len(list((self.root/'artifacts/task/failures').glob('*.json'))),8)
+        self.assertEqual(len(read_json(self.root/'tasks/task.runs.json')),16)
+        self.assertEqual(list((mega_artifacts.managed_root(self.root,'task')).glob('run-*')),[])

@@ -179,5 +179,24 @@ class ArtifactsTests(unittest.TestCase):
         self.assertTrue(report['failed']); self.assertEqual(report['logical_bytes_deleted'], 0)
         self.assertTrue(Path(row['path']).exists())
 
+    def test_known_bounded_runs_summary_does_not_block_later_cleanup(self):
+        row = self.artifact(); self.finish()
+        tasks = self.root / 'tasks'; tasks.mkdir()
+        (tasks / 'task.json').write_text(json.dumps({'task_id': 'task', 'acceptance': {}}))
+        (tasks / 'task.runs.json').write_text(json.dumps([{'job_id': 'previous-run', 'failed': False}]))
+        report = a.sweep(self.root, 'task')
+        self.assertFalse(report['failed']); self.assertFalse(Path(row['path']).exists())
+
+    def test_malformed_contract_or_run_summaries_fail_closed(self):
+        row = self.artifact(); self.finish()
+        tasks = self.root / 'tasks'; tasks.mkdir()
+        (tasks / 'task.json').write_text(json.dumps({'task_id': 'task'}))
+        for name, value in [('bad.json', []), ('task.runs.json', [None]),
+                            ('task.runs.json', [{}] * 17), ('orphan.runs.json', [])]:
+            path = tasks / name; path.write_text(json.dumps(value))
+            report = a.sweep(self.root, 'task')
+            self.assertTrue(report['failed']); self.assertTrue(Path(row['path']).exists())
+            path.unlink()
+
 
 if __name__ == '__main__': unittest.main()

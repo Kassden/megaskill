@@ -226,7 +226,10 @@ def _references(root, contract_roots, max_metadata_bytes=4 * 1024 * 1024):
                             records += 1
                             if records > 10000 or time.monotonic() > deadline:
                                 raise ValueError('proof metadata record/time budget exceeded')
-                            item = json.loads(line); oid = item.get('obligation_id')
+                            item = json.loads(line)
+                            if not isinstance(item, dict):
+                                raise ValueError('malformed proof event: object required')
+                            oid = item.get('obligation_id')
                             if item.get('kind') in ('edit', 'reopen', 'failed'):
                                 current[oid] = []
                             elif item.get('kind') == 'proof':
@@ -235,6 +238,18 @@ def _references(root, contract_roots, max_metadata_bytes=4 * 1024 * 1024):
                     collect(proofs)
             elif path.suffix == '.json':
                 task = read_json(path)
+                if path.name.endswith('.runs.json') and isinstance(task, list):
+                    # Managed execution summaries are a bounded list, unlike
+                    # contracts. Require the matching owning task contract;
+                    # arbitrary list-shaped JSON must still fail closed.
+                    owner_id = path.name[:-len('.runs.json')]
+                    owner = read_json(path.with_name(owner_id + '.json'))
+                    if (not isinstance(owner, dict) or owner.get('task_id') != owner_id
+                            or len(task) > 16 or any(not isinstance(row, dict) for row in task)):
+                        raise ValueError('malformed or unowned managed run summaries')
+                    continue
+                if not isinstance(task, dict):
+                    raise ValueError('malformed task contract: object required')
                 for key in ('acceptance', 'outcome_context', 'plan'):
                     collect(task.get(key))
     return paths
