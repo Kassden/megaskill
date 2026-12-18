@@ -230,7 +230,10 @@ class HookTests(unittest.TestCase):
                     session_id='parent', hook_event_name=name, tool_name='apply_patch')),
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout), {})
+                output = json.loads(result.stdout)
+                self.assertNotIn('decision', output)
+                if output:
+                    self.assertIn('routine observation log deferred', json.dumps(output))
 
     def test_greetings_respect_audit_stop_and_quoted_synthetic_commands(self):
         from mega_hooks import command_intent

@@ -4,7 +4,7 @@ from collections import deque
 import hashlib
 import json
 from pathlib import Path
-from mega_store import binding_root, digest, read_json, safe_id
+from mega_store import binding_root, digest, read_json, safe_id, identity_key
 
 
 def validate_outcome_context(context, ids):
@@ -245,19 +245,20 @@ def outcome_errors(task, oid, evidence):
 
 def handler_revision():
     names = ('mega_hooks.py', 'mega_outcomes.py', 'mega_completion.py', 'mega_task.py',
-             'mega_store.py', 'mega_agents.py', 'mega_decision.py', 'mega_plan_check.py')
-    snapshot = [(name, digest(Path(__file__).with_name(name))) for name in names]
+             'mega_store.py', 'mega_agents.py', 'mega_decision.py', 'mega_plan_check.py',
+             'mega_supervision.py', 'mega_artifacts.py', 'mega_process.py', 'mega_runtime_cli.py')
+    snapshot = [(name, digest(Path(__file__).with_name(name))) for name in names if Path(__file__).with_name(name).is_file()]
     return hashlib.sha256(json.dumps(snapshot).encode()).hexdigest()
 
 
 def receipt_path(session):
-    return binding_root() / 'receipts' / (safe_id(session) + '.jsonl')
+    return binding_root() / 'receipts' / (identity_key(session) + '.jsonl')
 
 
 def runtime_status(session, max_age=900, task_id=None, root=None):
     """Missing invocation is unknown enforcement, never an empty successful audit."""
     path = receipt_path(session)
-    binding = read_json(binding_root()/(safe_id(session)+'.json'), {})
+    binding = read_json(binding_root()/(identity_key(session)+'.json'), {})
     bound = isinstance(binding, dict) and binding.get('session_id') == session and bool(binding.get('task_id'))
     task_id = task_id or (binding.get('task_id') if bound else None)
     bound = bound and binding.get('task_id') == task_id
