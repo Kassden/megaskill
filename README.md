@@ -53,6 +53,18 @@ Hooks never deny tools or change native trust. Real registration is qualified ag
 
 See [runtime enforcement](references/runtime-enforcement.md), [subagent dispatch](references/subagent-dispatch.md) and [execution contract](references/execution-contract.md) for executable interfaces, schema compatibility and honest assurance levels.
 
+## Active Execution and Temporary Output
+
+Enrolled substantial tasks are supervised during tool and child activity, including native Goal/manual continuation and long turns without Stop. Advisory hook context surfaces repeated work and missing accepted progress. Only new accepted outcome milestones renew budgets; timestamps, fresh report copies and child churn do not. Exhaustion requires explicit user resume instead of silently rearming the same attempt.
+
+Measured stages declare expected time, storage, peak RAM and work units before bulk execution. A representative source-linked pilot gates admission; explicit start/finish gives each active stage a bounded deadline. Reuse canonical outputs rather than rerunning or copying an entire workload for every check. This policy scales to the measured workload rather than imposing an arbitrary panel/file cap.
+
+Managed `run` and `prove` processes have deadlines and bounded diagnostics. The runner cleans its owned process group and preserves interruption; arbitrarily detached sessions remain unverified. Advisory hooks do not promise a universal hard stop of native tools. Exact session/task/root/plan handoff checks keep reused threads from monitoring an old task.
+
+Task-owned disposable artifacts are registered when produced and automatically swept during work and at completion. Active/foreign consumers, inputs, maintained source/tests, canonical deliverables, necessary proof/failure evidence, dependencies, databases and rollback material survive. Names, extensions, age and `.mega` membership are insufficient deletion authority. Receipts distinguish actual logical deletion from observed free-space changes.
+
+See [operational commands](references/runtime-enforcement.md#active-supervision-managed-runs-and-retention) and the [architecture decision](docs/adr/active-execution-artifact-lifecycle.md). Small reversible changes and audit-only requests retain their lean workflow.
+
 ## What It Provides
 
 - Goal locking with acceptance criteria and out-of-scope boundaries.
@@ -500,3 +512,6 @@ python3 scripts/mega_hook_canary.py --workspace /fresh/empty/fixture-directory
 ```
 
 The evaluator validates scenarios by default. Explicit fixture runs are protocol evidence; controlled model comparisons require isolated skill catalogs, helper paths, inputs and profiles. Unit/fixture success cannot establish native enforcement, historical efficacy or time/token savings. The canary's retired `--execute` flag is unsupported. New task readers support strict schema 1 and 2; unknown versions fail certification, and migration is explicit, dry-run-first and history preserving.
+
+
+Managed runs retain unknown producers' active leases and scratch by default. `--foreground` explicitly declares that all writers remain in the launched group and no detached/external writer exists; only this producer contract enables eligible automatic disposal after verified group cleanup. It is not an OS containment guarantee. Managed stage storage checks during execution and final readback can terminate the owned group on a resource violation or unavailable measurement. Bounded artifact sweep controls (`--max-files`, `--max-bytes`, `--max-seconds`) and routine log rotation keep maintenance finite while preserving proof-pinned logs. Stage finish sweeps eligible output; it cannot override protected consumers or proof references.

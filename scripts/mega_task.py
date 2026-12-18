@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from uuid import uuid4
-from mega_store import atomic_json, append_jsonl, binding_root, digest, locked, read_json, safe_id
+from mega_store import atomic_json, append_jsonl, binding_root, digest, locked, read_json, safe_id, identity_key
 from mega_completion import evaluate, load_contract, validate_contract, validate_blocker, BLOCKER_CLASSES
 
 
@@ -51,11 +51,14 @@ def register(root, task_id, plan, goal, mode='execute', session=None, obligation
         atomic_json(path, contract)
     if session:
         bind(root, task_id, session, replace_authority)
+    if schema_version == 2 and mode == "execute":
+        from mega_supervision import configure
+        configure(root, task_id)
     return contract
 
 
 def check_binding_replacement(root, task_id, session, authority=None):
-    previous = read_json(binding_root() / (safe_id(session) + '.json'), {})
+    previous = read_json(binding_root() / (identity_key(session) + '.json'), {})
     if not isinstance(previous, dict): raise ValueError('invalid previous session binding')
     old_id = previous.get('task_id')
     if old_id and (old_id != task_id or previous.get('root') != str(Path(root).resolve())):
@@ -65,11 +68,13 @@ def check_binding_replacement(root, task_id, session, authority=None):
     return previous
 
 
-def bind(root, task_id, session, replace_authority=None):
+def bind(root, task_id, session, replace_authority=None, expected_previous=None):
     task = load_contract(root, task_id)
-    path = binding_root() / (safe_id(session) + '.json')
+    path = binding_root() / (identity_key(session) + '.json')
     with locked(path.with_suffix('.lock')):
         previous = check_binding_replacement(root, task_id, session, replace_authority)
+        if expected_previous is not None and (previous.get('task_id'), previous.get('root')) != expected_previous:
+            raise ValueError('handoff expected old task/root changed before binding commit')
         contract_path = task_path(root, task_id)
         with locked(contract_path.with_suffix('.lock')):
             task = load_contract(root, task_id)
@@ -85,7 +90,7 @@ def bind(root, task_id, session, replace_authority=None):
         # these fields are never tool permissions.
         for key in ('authority', 'paused', 'status_turn', 'is_child', 'parent_session_id',
                     'authority_conflict', 'conflict_notified', 'child_turns', 'completion_control'):
-            if key in previous:
+            if key in previous and previous.get('task_id') == task_id and previous.get('root') == str(Path(root).resolve()):
                 binding[key] = previous[key]
         atomic_json(path, binding)
 
@@ -136,6 +141,9 @@ def event(root, task_id, kind, oid='', **fields):
     record = dict(fields, event_id='evt-' + uuid4().hex, task_id=task_id,
                   plan_hash=task['plan_hash'], obligation_id=oid, kind=kind, timestamp=datetime.now(timezone.utc).isoformat())
     append_jsonl(Path(root) / 'tasks' / (task_id + '.events.jsonl'), record)
+    if kind == 'done':
+        from mega_runtime_cli import accepted_progress
+        accepted_progress(root, task_id)
     return record
 
 
@@ -241,6 +249,7 @@ def main():
             if name == 'migrate': c.add_argument('--goal')
     proof = sub.add_parser('prove'); proof.add_argument('--id', required=True); proof.add_argument('--obligation', required=True)
     proof.add_argument('--kind', choices=['test', 'readback'], required=True); proof.add_argument('--artifact', action='append', required=True)
+    proof.add_argument('--timeout', type=float, default=600)
     proof.add_argument('command', nargs=argparse.REMAINDER)
     done = sub.add_parser('done'); done.add_argument('--id', required=True); done.add_argument('--obligation', required=True)
     done.add_argument('--proof', action='append', required=True)
@@ -250,9 +259,14 @@ def main():
             c.add_argument('--evidence', required=True); c.add_argument('--resolution', required=True)
             c.add_argument('--blocker-class', choices=sorted(BLOCKER_CLASSES), required=True)
             c.add_argument('--attempted', action='append', required=True, help='attempted alternative and observed result')
+    from mega_runtime_cli import add_parsers, dispatch
+    add_parsers(sub)
     a = p.parse_args(); root = a.root.resolve()
     try:
-        if a.cmd == 'register':
+        if a.cmd in ('supervision', 'stage', 'artifacts', 'run', 'handoff'):
+            out = dispatch(a, root)
+            print(json.dumps(out)); return 1 if a.cmd == 'run' and out.get('failed') else 0
+        elif a.cmd == 'register':
             from mega_plan_check import validate
             obligations = read_json(Path(a.obligations)) if a.obligations else None
             if a.obligations and not isinstance(obligations, list):
@@ -293,7 +307,8 @@ def main():
         elif a.cmd == 'bind':
             bind(root, a.id, a.session, a.replace_authority); out = {'bound': a.session}
         elif a.cmd == 'evaluate':
-            out = evaluate(root, a.id, require_outcomes=True); print(json.dumps(out)); return 0 if out['verdict'] in ('complete', 'blocked', 'paused') else 1
+            from mega_runtime_cli import accepted_progress
+            out = accepted_progress(root, a.id); print(json.dumps(out)); return 0 if out['verdict'] in ('complete', 'blocked', 'paused') else 1
         elif a.cmd == 'show': out = read_json(task_path(root, a.id))
         elif a.cmd in ('reconcile', 'migrate'):
             if a.apply and a.dry_run: raise ValueError('choose --apply or --dry-run')
@@ -312,6 +327,9 @@ def main():
                 out['status'] = {'pause':'paused', 'cancel':'cancelled', 'resume':'active'}[a.cmd]
                 out['lifecycle_reason'] = a.reason
                 atomic_json(path, out)
+            if a.cmd == 'resume':
+                from mega_supervision import status, resume
+                if status(root, a.id).get('status') != 'unenrolled': resume(root, a.id, a.reason)
         elif a.cmd == 'prove':
             task = load_contract(root, a.id, executable=True)
             obligation = next((o for o in task['obligations'] if o['id'] == a.obligation), None)
@@ -322,11 +340,12 @@ def main():
             paths = [Path(raw).resolve() for raw in a.artifact]
             if not all(path.is_file() for path in paths): raise ValueError('proof artifact missing')
             before = {str(path): digest(path) for path in paths}
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            from mega_process import run
+            result = run(cmd, timeout=a.timeout)
             after = {str(path): digest(path) for path in paths if path.is_file()}
-            code = result.returncode if before == after else 1
+            code = result['returncode'] if before == after and not result['timed_out'] and result['cleanup_verified'] else 1
             out = event(root, a.id, 'proof', a.obligation, proof_kind=a.kind, exit_code=code,
-                        command=cmd, artifacts=after, failure_output=redacted_failure(result.stdout + result.stderr) if code else None, output_hash=__import__('hashlib').sha256((result.stdout+result.stderr).encode()).hexdigest())
+                        command=cmd, artifacts=after, failure_output=redacted_failure(result['stdout_tail'] + result['stderr_tail']) if code else None, output_hash=result['output_hash'], timed_out=result['timed_out'], cleanup_verified=result['cleanup_verified'], cleanup_scope=result['cleanup_scope'], output_bytes=result['output_bytes'], diagnostic_truncated=result['diagnostic_truncated'])
             print(json.dumps(out)); return 0 if code == 0 else 1
         elif a.cmd == 'done': out = event(root, a.id, 'done', a.obligation, proof_ids=a.proof)
         else:

@@ -26,8 +26,9 @@ class MegaEvalTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         return mega_eval.validate_spec(path)
 
-    def test_canonical_schema_preserves_twenty_cases_and_model_boundary(self):
-        self.assertEqual(len(self.spec['cases']), 20)
+    def test_canonical_schema_preserves_prior_cases_and_adds_runtime_regressions(self):
+        self.assertEqual(len(self.spec['cases']), 23)
+        self.assertTrue({'active-no-stop-and-stage-calibration', 'owned-temporary-artifact-lifecycle', 'bounded-verification-and-handoff'}.issubset({c['id'] for c in self.spec['cases']}))
         self.assertEqual(sum(c['origin'] == 'legacy' for c in self.spec['cases']), 5)
         self.assertEqual(sum(c['kind'] == 'model' for c in self.spec['cases']), 7)
         self.assertNotIn('--execute', json.dumps(self.spec))

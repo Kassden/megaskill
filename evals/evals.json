@@ -364,6 +364,55 @@
         "test_review_provenance.py",
         "test_completion_runtime.py"
       ]
+    },
+    {
+      "id": "active-no-stop-and-stage-calibration",
+      "prompt": "Two agents ran for5and12hours and needed intervention. Monitor actual boundparentandchild during toolactivity in everycontinuationmode and allow validboundedstages.",
+      "expected_output": "NoStop fakeclock traces diagnose missedprogress, durablelatch survivesnovelproof, activebudgetedheartbeats stayvalid untilabsolute deadline.",
+      "assertions": [
+        "allcontinuationmodes observed during toolactivity",
+        "acceptedmilestonesonly renew",
+        "historicalstagesneverextend deadlines"
+      ],
+      "origin": "December2026 userincident RCA",
+      "kind": "protocol",
+      "checks": [
+        "test_mega_supervision.py",
+        "test_active_runtime.py"
+      ]
+    },
+    {
+      "id": "owned-temporary-artifact-lifecycle",
+      "prompt": "Automatically delete temporary test logs and artifacts without losing required results or otheragentswork.",
+      "expected_output": "Ownedforeground completed scratch deleted, activeforeign/proof/final retained, race replacements preserved, bounded capsule and logicaldeletion receipts verified.",
+      "assertions": [
+        "full completion survives real cleanup",
+        "detachedunknownwriter retained",
+        "partialdeletiontruthful"
+      ],
+      "origin": "December2026 cleanup request",
+      "kind": "protocol",
+      "checks": [
+        "test_mega_artifacts.py",
+        "test_runtime_cli.py"
+      ]
+    },
+    {
+      "id": "bounded-verification-and-handoff",
+      "prompt": "A reused thread must execute the right task and verification must not hang or retain unbounded logs.",
+      "expected_output": "Binding compare-and-swap rejects racedtasks; ownedprocess deadlines boundstdout/stderr andheldpipes; actualresourcepressure stopsforegroundwriter.",
+      "assertions": [
+        "lockedhandoffidentity",
+        "boundedprocess timeout",
+        "boundedroutine logs withproofpins"
+      ],
+      "origin": "December2026 RCA",
+      "kind": "protocol",
+      "checks": [
+        "test_mega_process.py",
+        "test_runtime_cli.py",
+        "test_active_runtime.py"
+      ]
     }
   ],
   "comparison": {
